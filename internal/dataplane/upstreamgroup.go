@@ -548,7 +548,9 @@ func (t *groupTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 			return resp, nil
 		}
 		u.active.Add(-1)
-		if !isConnectError(err) {
+		// A dial the client's cancellation cut short says nothing about the
+		// upstream: no failure is reported and no other candidate is tried.
+		if !isConnectError(err) || clientClosed(req, err) {
 			return nil, err
 		}
 		u.reportFailure()

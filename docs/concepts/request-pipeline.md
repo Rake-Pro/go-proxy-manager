@@ -193,6 +193,75 @@ reads those sets from a package-level handle installed before each reload
 takes effect on the next request without threading the ledger through every
 build function.
 
+## CONNECT is refused before routing
+
+gpm is a reverse proxy, never a forward proxy, so a `CONNECT` request is
+answered on the data-plane listeners (plain HTTP, and HTTPS over HTTP/1.1 and
+HTTP/2) before routing and before every tier above:
+
+- **Answer.** `405 Method Not Allowed` with
+  `Allow: GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS` and the plain status
+  text (no error page: no host has been chosen yet). An HTTP/1.1 connection is
+  closed after it.
+- **No host yet.** The `405` is answered before the host is known, so it
+  carries no security headers: no HSTS and none of the per-host or
+  settings-level `securityHeaders`. `Allow` is advisory: every other method
+  is still forwarded to upstreams as before.
+- **Records.** One access log entry with `deny: connect`, counted in
+  `gpm_denials_total{reason="connect"}`. No upstream is contacted, so there is
+  no `upstream error` line and no `gpm_http_upstream_errors_total` count (before,
+  the request reached the reverse proxy, which cannot serve it, and got a
+  generated `502`).
+- **WebSocket over HTTP/2 (RFC 8441 extended CONNECT)** is not supported: the
+  HTTPS listener does not advertise `SETTINGS_ENABLE_CONNECT_PROTOCOL` (the Go
+  runtime leaves it off), so browsers open WebSockets over HTTP/1.1, which
+  works as before. Should an extended CONNECT reach gpm anyway (a runtime
+  started with `GODEBUG=http2xconnect=1`), it gets the same `405`; the reverse
+  proxy could not carry it either.
+
+## When the client goes away first (499)
+
+A client that closes the request before the upstream has sent response
+headers (a browser leaving a page with an open event stream or long poll,
+`curl -m 5`) is not an upstream failure:
+
+- **Nothing is written.** No error page; an HTTP/1.1 connection is closed
+  without a response, an HTTP/2 stream the client reset gets nothing more.
+- **Recorded as `499`** in the access log (status `499`, `0` bytes), the
+  analytics event and `gpm_http_requests_total` (class `4xx`). `499` is
+  nginx's "client closed request": a status gpm records, never one it sends.
+- **Not counted against the upstream.** No `WARN upstream error` (a `DEBUG`
+  line instead), no `gpm_http_upstream_errors_total`, no passive health
+  failure and no failover attempt at another upstream-group member. This holds
+  for a single upstream, a location upstream, an upstream group, a pinned
+  upstream and a WebSocket upgrade still waiting for its `101`.
+- **Only the client's own cancellation counts.** gpm derives no deadline of
+  its own from the request context, so a cancelled context means the client's
+  connection (HTTP/1.1) or stream (HTTP/2) closed. The statuses gpm decides
+  keep their meaning: `504` for a timeout awaiting the upstream (dial,
+  `timeouts.readSeconds`, `-upstream-response-header-timeout`), `502` for a
+  refused, reset, TLS or pin failure, also when the client leaves a moment
+  after the failure. An upload that stalls past the 60 s body idle timeout is
+  gpm's timeout, not a client abort, and keeps its `502`/`504`. A reload or a
+  shutdown does not end a request that waits for its upstream.
+- **A client that aborts in the middle of an upload** may be recorded as
+  either `499` or `502`, depending on which side notices first: the
+  cancelled request (`499`) or the failed body read (`502`).
+- **After the response headers** this rule does not apply: a client that
+  leaves during the body is handled as before.
+- **What you no longer see.** With the default unbounded upstream
+  response-header timeout, an upstream that hangs without answering and whose
+  clients give up is now recorded only as `499`: no `5xx`, no
+  `gpm_http_upstream_errors_total`, no `WARN upstream error` (before, each such
+  request was a `502` and an upstream error). Likewise an upstream-group member
+  that silently drops connection attempts is no longer marked down passively
+  when clients cancel inside the dial timeout; the active health probe still
+  marks it down. To keep a hung upstream visible, set an upstream
+  response-header timeout (`-upstream-response-header-timeout` /
+  `GPM_UPSTREAM_RESPONSE_HEADER_TIMEOUT` fleet-wide, or `timeouts.readSeconds`
+  on the proxy host), which turns the wait into a `504` with an upstream error,
+  and/or alert on the rate of `499` per host.
+
 ## Path composition
 
 **Path composition** (`internal/dataplane/rewrite.go`, `proxy.go`,

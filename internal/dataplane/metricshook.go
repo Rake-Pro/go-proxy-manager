@@ -93,6 +93,9 @@ func hostNameOf(r *http.Request) string {
 type reqMeta struct {
 	deny string
 	sig  string
+	// clientClosed is set when the client went away before the upstream
+	// answered (see clientClosed); the request is recorded as 499.
+	clientClosed bool
 }
 
 type reqMetaKey struct{}

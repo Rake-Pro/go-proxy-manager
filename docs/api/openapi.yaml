@@ -3493,12 +3493,18 @@ components:
           items:
             type: object
             properties:
+              status:
+                type: integer
+                description: >-
+                  Response status. 499 when the client closed the request
+                  before the upstream sent response headers (nothing was sent).
               deny:
                 type: string
                 description: >-
                   Reason an access-control tier refused the request (the denial
                   reasons of gpm_denials_total, for example path-block,
-                  access-list, rate-limit, guard). Omitted when nothing refused it.
+                  access-list, rate-limit, guard, connect). Omitted when nothing
+                  refused it.
             additionalProperties: true
           description: Newest first. Shape depends on internal/dataplane's access-log entry.
         capacity:

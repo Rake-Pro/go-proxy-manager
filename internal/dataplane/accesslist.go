@@ -500,7 +500,7 @@ func accessListHandler(c accessList, ipOf func(*http.Request) net.IP, geoLookup 
 		if !c.hasIP && !c.hasAuth && !c.hasGeo {
 			if c.explicitDeny {
 				countDenial(r, "access-list")
-				serveErrorPage(w, http.StatusForbidden, ep, host, func() {
+				serveErrorPage(w, r, http.StatusForbidden, ep, host, func() {
 					http.Error(w, "Forbidden", http.StatusForbidden)
 				})
 				return
@@ -567,7 +567,7 @@ func accessListHandler(c accessList, ipOf func(*http.Request) net.IP, geoLookup 
 			return
 		}
 		countDenial(r, denyReason)
-		serveErrorPage(w, http.StatusForbidden, ep, host, func() {
+		serveErrorPage(w, r, http.StatusForbidden, ep, host, func() {
 			http.Error(w, "Forbidden", http.StatusForbidden)
 		})
 	})
@@ -624,7 +624,7 @@ func anyAccessListHandler(lists []accessList, names []string, ipOf func(*http.Re
 		log.Debug().Str("host", host).Str("accessListsMode", "any").Strs("accessLists", names).
 			Str("client", ip.String()).Str("path", logPath(r.URL.Path)).
 			Msg("dataplane: no access list in the group allowed the request")
-		serveErrorPage(w, http.StatusForbidden, ep, host, func() {
+		serveErrorPage(w, r, http.StatusForbidden, ep, host, func() {
 			http.Error(w, "Forbidden", http.StatusForbidden)
 		})
 	})

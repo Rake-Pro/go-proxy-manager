@@ -191,7 +191,8 @@ func TestAuthGateRefusalsUseErrorPages(t *testing.T) {
 			if rec.Code != tc.wantStatus {
 				t.Fatalf("status = %d, want %d", rec.Code, tc.wantStatus)
 			}
-			want := "<h1>" + statusKey(tc.wantStatus) + " " + http.StatusText(tc.wantStatus) + " on m</h1>"
+			// .Host is the request's host, not the object name "m".
+			want := "<h1>" + statusKey(tc.wantStatus) + " " + http.StatusText(tc.wantStatus) + " on " + hostKey(tc.req().Host) + "</h1>"
 			if got := rec.Body.String(); got != want {
 				t.Fatalf("body = %q, want %q", got, want)
 			}

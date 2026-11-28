@@ -544,7 +544,40 @@ func (s *Server) acmeChallengeStore() ACMEChallengeStore {
 	return nil
 }
 
+// denyConnect is the access log's deny reason (and the denial counter's
+// label) for a refused CONNECT.
+const denyConnect = "connect"
+
+// connectAllow is the Allow header of the CONNECT refusal: the methods gpm
+// forwards to an upstream, CONNECT excepted.
+const connectAllow = "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS"
+
+// refuseConnect answers CONNECT with 405 before routing and before any tier.
+// gpm is a reverse proxy, never a forward proxy: no tunnel is ever opened, and
+// before this the request reached the reverse proxy, which cannot serve it, so
+// the client got a generated 502 counted as an upstream error although no
+// upstream was contacted. This covers HTTP/1.1, plain HTTP/2 CONNECT and an
+// RFC 8441 extended CONNECT (:protocol), which the listeners do not offer (Go
+// leaves SETTINGS_ENABLE_CONNECT_PROTOCOL off unless GODEBUG=http2xconnect=1)
+// and the reverse proxy could not carry either. It reports false for any
+// other method.
+func refuseConnect(w http.ResponseWriter, r *http.Request) bool {
+	if r.Method != http.MethodConnect {
+		return false
+	}
+	countDenial(r, denyConnect)
+	// net/http closes an HTTP/1.1 connection after any CONNECT answer, so
+	// tunnel bytes a client sends right behind the request are never read
+	// as a next request.
+	w.Header().Set("Allow", connectAllow)
+	http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
+	return true
+}
+
 func (s *Server) dispatchHTTP(w http.ResponseWriter, r *http.Request) {
+	if refuseConnect(w, r) {
+		return
+	}
 	// ACME HTTP-01 first: before host routing, force-SSL redirect, and auth.
 	if serveACMEChallenge(s.acmeChallengeStore(), w, r) {
 		return
@@ -553,5 +586,8 @@ func (s *Server) dispatchHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) dispatchHTTPS(w http.ResponseWriter, r *http.Request) {
+	if refuseConnect(w, r) {
+		return
+	}
 	s.current().serveHTTPS(w, r)
 }

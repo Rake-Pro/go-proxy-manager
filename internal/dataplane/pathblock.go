@@ -257,6 +257,6 @@ func pathBlockHandler(p *pathBlock, ipOf func(*http.Request) net.IP, host string
 			plain()
 			return
 		}
-		serveErrorPage(w, p.denyStatus, ep, host, plain)
+		serveErrorPage(w, r, p.denyStatus, ep, host, plain)
 	})
 }

@@ -343,7 +343,7 @@ func rateLimitHandlerWith(l *rateLimiter, rl model.RateLimitMiddleware, ipOf fun
 			}
 			w.Header().Set("Retry-After", strconv.Itoa(retry))
 			countDenial(r, "rate-limit")
-			serveErrorPage(w, http.StatusTooManyRequests, ep, host, func() {
+			serveErrorPage(w, r, http.StatusTooManyRequests, ep, host, func() {
 				http.Error(w, http.StatusText(http.StatusTooManyRequests), http.StatusTooManyRequests)
 			})
 			return

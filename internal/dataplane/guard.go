@@ -168,7 +168,7 @@ func guardHandler(c guard, ipOf func(*http.Request) net.IP, host string, ep *com
 			if hit.name != "" {
 				noteSignature(r, "guard:"+hit.name)
 			}
-			serveErrorPage(w, c.denyStatus, ep, host, func() {
+			serveErrorPage(w, r, c.denyStatus, ep, host, func() {
 				http.Error(w, http.StatusText(c.denyStatus), c.denyStatus)
 			})
 			return

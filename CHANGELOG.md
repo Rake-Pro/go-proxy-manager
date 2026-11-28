@@ -601,6 +601,14 @@ vulnerability:
 
 ### Changed
 
+- Error pages print the request's host (#191): `{{.Host}}` in a custom error
+  page is now the host name the client asked for, as the router matched it
+  (lower-case, no port), instead of the ProxyHost object name, which for a
+  discovered host encodes where the backend lives. A Host the router would not
+  accept, one over 253 bytes, or an IPv6 literal prints as the empty string. The object name
+  stays in gpm's log lines and the metrics `host` label. Applies to every page:
+  the generated `502`/`504`, `interceptUpstream`, gate refusals, maintenance
+  and parked hosts.
 - Docs (#65): the per-host SSO how-to is corrected after the walk. Its
   example put a group name in `requiredRoles`, which denies everyone; it now
   also covers the per-domain redirect URI, the port 443 requirement, the
@@ -737,6 +745,25 @@ vulnerability:
 
 ### Fixed
 
+- `CONNECT` is refused with `405` (#192): on the plain HTTP and HTTPS
+  listeners (HTTP/1.1 and HTTP/2) a `CONNECT` request is answered before
+  routing and before every tier with `405 Method Not Allowed` and an `Allow`
+  header, logged with `deny: connect` and counted in
+  `gpm_denials_total{reason="connect"}`. It used to reach the reverse proxy and
+  get a generated `502`, logged and counted as an upstream error although no
+  upstream was contacted. WebSocket over HTTP/2 (extended CONNECT) was never
+  offered and is refused the same way.
+- A client that closes the request before the upstream sent response headers
+  (#199) is recorded as `499` (access log, analytics, the request counter's
+  `4xx` class) instead of `502`: no error page is written, no
+  `WARN upstream error` is logged, `gpm_http_upstream_errors_total` is not
+  incremented, and an upstream group neither marks the member down nor tries
+  the next one. An HTTP/1.1 connection is closed without a response. A
+  timeout gpm enforces (`504`), a refused, reset, TLS or pin failure (`502`)
+  and a stalled upload keep their status. With the default unbounded
+  `-upstream-response-header-timeout`, a hung upstream whose clients give up
+  is now only visible as `499`s; set that flag or `timeouts.readSeconds` to
+  get a `504` and an upstream-error count.
 - Per-host SSO on a location (#65): a sign-in started by an `oidc` or
   `auth-request` gate that only a `locations` entry carries now completes. The
   gate's own path (`/__gpm/oidc/callback`, the outpost `pathPrefix`) lies
