@@ -25,11 +25,18 @@ func withGlobalErrorPages(t *testing.T, cep *compiledErrorPages) {
 	t.Cleanup(func() { globalErrorPages.Store(prev) })
 }
 
+// hostReq is a request for host, as the error page renderer receives it.
+func hostReq(host string) *http.Request {
+	r := httptest.NewRequest("GET", "http://example.com/", nil)
+	r.Host = host
+	return r
+}
+
 func TestServeErrorPageUnconfiguredMatchesLegacyOutput(t *testing.T) {
 	withGlobalErrorPages(t, nil)
 	rec := httptest.NewRecorder()
 	called := false
-	serveErrorPage(rec, http.StatusForbidden, nil, "myhost", func() {
+	serveErrorPage(rec, hostReq("app.example.com"), http.StatusForbidden, nil, "myhost", func() {
 		called = true
 		http.Error(rec, "Forbidden", http.StatusForbidden)
 	})
@@ -53,7 +60,7 @@ func TestServeErrorPagePerStatusTemplate(t *testing.T) {
 		t.Fatalf("compileErrorPages: %v", err)
 	}
 	rec := httptest.NewRecorder()
-	serveErrorPage(rec, http.StatusBadGateway, ep, "myhost", func() {
+	serveErrorPage(rec, hostReq("app.example.com"), http.StatusBadGateway, ep, "myhost", func() {
 		t.Fatal("writeDefault must not run when a template resolves")
 	})
 	if rec.Code != http.StatusBadGateway {
@@ -79,7 +86,7 @@ func TestServeErrorPageSetsNosniff(t *testing.T) {
 		t.Fatalf("compileErrorPages: %v", err)
 	}
 	rec := httptest.NewRecorder()
-	serveErrorPage(rec, http.StatusForbidden, ep, "myhost", func() {
+	serveErrorPage(rec, hostReq("app.example.com"), http.StatusForbidden, ep, "myhost", func() {
 		t.Fatal("writeDefault must not run when a template resolves")
 	})
 	if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
@@ -97,10 +104,10 @@ func TestServeErrorPageDefaultFallback(t *testing.T) {
 	}
 	rec := httptest.NewRecorder()
 	// 503 has no dedicated template - the "default" entry must fill in.
-	serveErrorPage(rec, http.StatusServiceUnavailable, ep, "myhost", func() {
+	serveErrorPage(rec, hostReq("app.example.com"), http.StatusServiceUnavailable, ep, "myhost", func() {
 		t.Fatal("writeDefault must not run when the default template resolves")
 	})
-	if got := rec.Body.String(); got != "<p>default page host=myhost</p>" {
+	if got := rec.Body.String(); got != "<p>default page host=app.example.com</p>" {
 		t.Fatalf("body = %q", got)
 	}
 }
@@ -116,14 +123,14 @@ func TestServeErrorPageHostOverrideWinsOverSettings(t *testing.T) {
 		t.Fatalf("compileErrorPages(host): %v", err)
 	}
 	rec := httptest.NewRecorder()
-	serveErrorPage(rec, http.StatusBadGateway, host, "myhost", func() { t.Fatal("unexpected fallback") })
+	serveErrorPage(rec, hostReq("app.example.com"), http.StatusBadGateway, host, "myhost", func() { t.Fatal("unexpected fallback") })
 	if got := rec.Body.String(); got != "host" {
 		t.Fatalf("body = %q, want the host override to win over the settings-level page", got)
 	}
 
 	// A host with no override still falls back to the settings-level page.
 	rec2 := httptest.NewRecorder()
-	serveErrorPage(rec2, http.StatusBadGateway, nil, "otherhost", func() { t.Fatal("unexpected fallback") })
+	serveErrorPage(rec2, hostReq("app.example.com"), http.StatusBadGateway, nil, "otherhost", func() { t.Fatal("unexpected fallback") })
 	if got := rec2.Body.String(); got != "global" {
 		t.Fatalf("body = %q, want the settings-level page for a host with no override", got)
 	}
@@ -138,13 +145,15 @@ func TestServeErrorPageTemplateEscaping(t *testing.T) {
 		t.Fatalf("compileErrorPages: %v", err)
 	}
 	rec := httptest.NewRecorder()
-	serveErrorPage(rec, http.StatusForbidden, ep, `<script>alert(1)</script>`, func() {})
+	// A Host the router accepts may still carry markup characters; the
+	// page escapes them.
+	serveErrorPage(rec, hostReq(`<B>x"'&.example.com`), http.StatusForbidden, ep, "myhost", func() {})
 	body := rec.Body.String()
-	if strings.Contains(body, "<script>") {
+	if strings.Contains(body, "<b>") {
 		t.Fatalf("template output was not escaped: %q", body)
 	}
-	if !strings.Contains(body, "&lt;script&gt;") {
-		t.Fatalf("expected html/template to escape the Host value, got %q", body)
+	if want := "<p>&lt;b&gt;x&#34;&#39;&amp;.example.com</p>"; body != want {
+		t.Fatalf("body = %q, want %q", body, want)
 	}
 }
 
@@ -248,7 +257,7 @@ func TestCompileErrorPagesSkipsDisallowedTemplates(t *testing.T) {
 	for _, status := range []int{http.StatusServiceUnavailable, http.StatusTooManyRequests, http.StatusInternalServerError} {
 		rec := httptest.NewRecorder()
 		fellBack := false
-		serveErrorPage(rec, status, ep, "myhost", func() {
+		serveErrorPage(rec, hostReq("app.example.com"), status, ep, "myhost", func() {
 			fellBack = true
 			http.Error(rec, http.StatusText(status), status)
 		})
@@ -307,7 +316,7 @@ func TestErrorPageRenderIsSizeCapped(t *testing.T) {
 	}
 	fellBack := false
 	rec := httptest.NewRecorder()
-	serveErrorPage(rec, http.StatusServiceUnavailable, ep, "myhost", func() {
+	serveErrorPage(rec, hostReq("app.example.com"), http.StatusServiceUnavailable, ep, "myhost", func() {
 		fellBack = true
 		http.Error(rec, "Service Unavailable", http.StatusServiceUnavailable)
 	})
@@ -316,7 +325,7 @@ func TestErrorPageRenderIsSizeCapped(t *testing.T) {
 	}
 
 	rec = httptest.NewRecorder()
-	serveErrorPage(rec, http.StatusNotFound, ep, "myhost", func() { t.Fatal("a page under the cap must render") })
+	serveErrorPage(rec, hostReq("app.example.com"), http.StatusNotFound, ep, "myhost", func() { t.Fatal("a page under the cap must render") })
 	if rec.Body.Len() != 100*999 {
 		t.Fatalf("page under the cap: body = %d bytes, want %d", rec.Body.Len(), 100*999)
 	}
@@ -464,7 +473,7 @@ func TestErrorPageEscapingCostIsPaidAtCompile(t *testing.T) {
 		}
 		start = time.Now()
 		rec := httptest.NewRecorder()
-		serveErrorPage(rec, http.StatusBadGateway, ep, "myhost", func() { http.Error(rec, "x", http.StatusBadGateway) })
+		serveErrorPage(rec, hostReq("app.example.com"), http.StatusBadGateway, ep, "myhost", func() { http.Error(rec, "x", http.StatusBadGateway) })
 		if first := time.Since(start); first > 50*time.Millisecond {
 			t.Fatalf("%s: the first request took %v; the escaping must already be done", name, first)
 		}

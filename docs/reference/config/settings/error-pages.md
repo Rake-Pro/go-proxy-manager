@@ -51,13 +51,37 @@ Two things are deliberately **not** error pages:
 | <span id="settings-error-pages-intercept-upstream"></span> `interceptUpstream` | []int | Status codes (4xx/5xx) for which the **upstream's own** error response body is also replaced by the configured page. Default: only gpm-generated errors are replaced, never the upstream's own. |
 
 Templates execute with `{{.Status}}` (int), `{{.StatusText}}` (e.g. `"Bad
-Gateway"`), `{{.Host}}` (the matched ProxyHost name), and `{{.RequestID}}` (the
-`X-GPM-Request-Id` value when `-debug-headers`/`GPM_DEBUG_HEADERS=1` is on,
-empty otherwise), `html/template`, so all four are contextually escaped. A
+Gateway"`), `{{.Host}}` (the host name the request asked for, see below), and
+`{{.RequestID}}` (the `X-GPM-Request-Id` value when
+`-debug-headers`/`GPM_DEBUG_HEADERS=1` is on, empty otherwise), `html/template`,
+so all four are contextually escaped. A
 **ProxyHost's own `errorPages`** is resolved first for a given status (falling
 back to its own `default` template, then to the settings-level pages) so a host
 override always wins; a host with no override of its own uses the
 settings-level pages outright.
+
+### What `{{.Host}}` prints
+
+- The request's host name as the router matched it: lower-case, without the
+  port (`App.Example.com:8443` prints `app.example.com`). For a host name or an
+  IPv4 address this is one of the host's `domains`. An IPv6 literal Host
+  (`[2001:db8::1]`) prints as the empty string: the router matches it by a
+  truncated key, so it need not be one of the host's domains.
+- Never the ProxyHost object name. For a discovered host that name encodes
+  where the backend lives (an Ingress name and namespace, a container name),
+  which an anonymous client has no business seeing. The object name stays in
+  gpm's own log lines (`upstream error` and the gate warnings) and in the
+  metrics `host` label.
+- The same on every page: the generated `502`/`504`, an `interceptUpstream`
+  page (also when `upstream.hostHeader` sends the upstream another Host), a
+  gate refusal, a maintenance `503`, a parked host's page.
+- The value comes from the client, so it is printed only when it is a Host
+  header the router accepts (visible ASCII, no `/`, `\`, `?`, `#` or `@`, an
+  optional numeric port), is not an IPv6 literal and is at most 253 bytes
+  long. Anything else prints as
+  the empty string, so a template should read well with an empty `{{.Host}}`
+  (`{{with .Host}}on {{.}}{{end}}`). `html/template` escapes it like any other
+  field.
 
 ## Allowed template constructs
 
@@ -87,8 +111,8 @@ function inside a condition (`{{if len .Host}}`), a literal printed on its own
 (`{{"x"}}`), `index`, `slice`, `call` and any other function. Combine
 conditions by nesting `if` blocks instead of `and (eq ...) (ne ...)`.
 
-What these limits bound: the fields are short (`Host` is an object name of at
-most 253 bytes, the others are shorter), so one action builds a few KB at
+What these limits bound: the fields are short (`Host` is at most 253 bytes,
+the others are shorter), so one action builds a few KB at
 most, a template has at most 128 printing actions, and the nesting limit keeps
 the render's stack small. Measured on the largest templates that pass, in every
 HTML, CSS, JS and comment context: one render allocates at most about 7 MiB of

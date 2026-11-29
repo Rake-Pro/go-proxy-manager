@@ -500,7 +500,7 @@ func accessListHandler(c accessList, ipOf func(*http.Request) net.IP, geoLookup 
 		if !c.hasIP && !c.hasAuth && !c.hasGeo {
 			if c.explicitDeny {
 				countDenial(r, "access-list")
-				serveErrorPage(w, http.StatusForbidden, ep, host, func() {
+				serveErrorPage(w, r, http.StatusForbidden, ep, host, func() {
 					http.Error(w, "Forbidden", http.StatusForbidden)
 				})
 				return
@@ -567,7 +567,7 @@ func accessListHandler(c accessList, ipOf func(*http.Request) net.IP, geoLookup 
 			return
 		}
 		countDenial(r, denyReason)
-		serveErrorPage(w, http.StatusForbidden, ep, host, func() {
+		serveErrorPage(w, r, http.StatusForbidden, ep, host, func() {
 			http.Error(w, "Forbidden", http.StatusForbidden)
 		})
 	})
@@ -624,7 +624,7 @@ func anyAccessListHandler(lists []accessList, names []string, ipOf func(*http.Re
 		log.Debug().Str("host", host).Str("accessListsMode", "any").Strs("accessLists", names).
 			Str("client", ip.String()).Str("path", logPath(r.URL.Path)).
 			Msg("dataplane: no access list in the group allowed the request")
-		serveErrorPage(w, http.StatusForbidden, ep, host, func() {
+		serveErrorPage(w, r, http.StatusForbidden, ep, host, func() {
 			http.Error(w, "Forbidden", http.StatusForbidden)
 		})
 	})
@@ -777,12 +777,13 @@ func (e *rateLimitExemptList) walk(ip net.IP) (exempt bool, compared int) {
 }
 
 // rateLimitExemption returns the "@<name>" exemption of this build, or nil
-// when the registry has no such list (it then exempts nobody). It runs while
-// the build's handlers are constructed, never per request: the first call for
-// a name compiles the list, later calls of the same build share it.
+// when the registry has no such list or the list is disabled (it then exempts
+// nobody). It runs while the build's handlers are constructed, never per
+// request: the first call for a name compiles the list, later calls of the same
+// build share it.
 func (reg *registry) rateLimitExemption(name string) func(net.IP) bool {
 	al, ok := reg.accessLists[name]
-	if !ok {
+	if !ok || al.Disabled {
 		return nil
 	}
 	reg.rateLimitExemptMu.Lock()

@@ -68,13 +68,30 @@ var ssoKeyDir atomic.Pointer[string]
 // Call once at startup before serving; the env var always takes precedence.
 func SetSSOKeyDir(dir string) { ssoKeyDir.Store(&dir) }
 
+// ssoKeyOverride, set once at startup via SetSSOSigningKey, is the SSO signing
+// key the process read from GPM_SSO_SIGNING_KEY_FILE or GPM_SSO_SIGNING_KEY.
+var ssoKeyOverride atomic.Pointer[string]
+
+// SetSSOSigningKey supplies the SSO signing key read at startup (cmd/gpm reads
+// GPM_SSO_SIGNING_KEY_FILE, else GPM_SSO_SIGNING_KEY). Call once before
+// serving; a blank key leaves the resolution below unchanged.
+func SetSSOSigningKey(key string) { ssoKeyOverride.Store(&key) }
+
 // ssoSigningKey is the process-wide HMAC key for data-plane SSO cookies. It is
-// taken from GPM_SSO_SIGNING_KEY when set; otherwise, if a state dir was
-// configured (SetSSOKeyDir), it is loaded from (or generated into) a persisted
-// key file so sessions survive restarts; failing both it falls back to a random
-// per-process key. Resolved once, lazily, so a deployment without any
-// OIDC-gated host never touches the key file or logs the ephemeral-key notice.
-var ssoSigningKey = sync.OnceValue(func() []byte {
+// the key given to SetSSOSigningKey, else GPM_SSO_SIGNING_KEY when set;
+// otherwise, if a state dir was configured (SetSSOKeyDir), it is loaded from
+// (or generated into) a persisted key file so sessions survive restarts;
+// failing both it falls back to a random per-process key. Resolved once,
+// lazily, so a deployment without any OIDC-gated host never touches the key
+// file or logs the ephemeral-key notice.
+var ssoSigningKey = sync.OnceValue(resolveSSOSigningKey)
+
+func resolveSSOSigningKey() []byte {
+	if k := ssoKeyOverride.Load(); k != nil {
+		if v := strings.TrimSpace(*k); v != "" {
+			return []byte(v)
+		}
+	}
 	if v := strings.TrimSpace(os.Getenv("GPM_SSO_SIGNING_KEY")); v != "" {
 		return []byte(v)
 	}
@@ -91,7 +108,7 @@ var ssoSigningKey = sync.OnceValue(func() []byte {
 	}
 	log.Warn().Msg("data-plane OIDC: using an ephemeral SSO signing key; set GPM_SSO_SIGNING_KEY to persist sessions across restarts")
 	return k
-})
+}
 
 // loadOrCreateSSOKey reads the persisted 32-byte SSO signing key (hex-encoded)
 // from dir, generating and atomically writing it on first use. The file is 0600
@@ -557,7 +574,7 @@ func (d *dataOIDC) handler(next http.Handler) http.Handler {
 		if _, ok := d.domains[hostKey(r.Host)]; !ok {
 			log.Warn().Str("host", d.hostName).Str("requestHost", clipLog(r.Host, logHostMax)).
 				Msg("oidc: request host is not a configured domain of this host")
-			refuse(w, http.StatusNotFound, d.ep, d.hostName, "no such host")
+			refuse(w, r, http.StatusNotFound, d.ep, d.hostName, "no such host")
 			return
 		}
 		if d.owns(r.URL.Path) {
@@ -569,7 +586,7 @@ func (d *dataOIDC) handler(next http.Handler) http.Handler {
 			sess.IdP == d.idpName && sess.Iat >= ssoRevokedAt() && (sess.EmailVerified || !d.cfgTmpl.RequireVerifiedEmail) {
 			if !d.authorized(sess.Groups) {
 				countDenial(r, "auth-oidc")
-				refuse(w, http.StatusForbidden, d.ep, d.hostName, "forbidden")
+				refuse(w, r, http.StatusForbidden, d.ep, d.hostName, "forbidden")
 				return
 			}
 			injectSSOIdentity(r, sess)
@@ -589,21 +606,21 @@ func (d *dataOIDC) beginLogin(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		if errors.Is(err, errOIDCHostNotConfigured) {
 			log.Warn().Str("host", d.hostName).Str("requestHost", clipLog(r.Host, logHostMax)).Msg("oidc: refusing login for an unconfigured request host")
-			refuse(w, http.StatusNotFound, d.ep, d.hostName, "no such host")
+			refuse(w, r, http.StatusNotFound, d.ep, d.hostName, "no such host")
 			return
 		}
 		log.Warn().Str("host", d.hostName).Err(err).Msg("oidc discovery failed")
-		refuse(w, http.StatusBadGateway, d.ep, d.hostName, "authentication unavailable")
+		refuse(w, r, http.StatusBadGateway, d.ep, d.hostName, "authentication unavailable")
 		return
 	}
 	state, err := oidc.NewState()
 	if err != nil {
-		refuse(w, http.StatusInternalServerError, d.ep, d.hostName, "authentication unavailable")
+		refuse(w, r, http.StatusInternalServerError, d.ep, d.hostName, "authentication unavailable")
 		return
 	}
 	nonce, err := oidc.NewNonce()
 	if err != nil {
-		refuse(w, http.StatusInternalServerError, d.ep, d.hostName, "authentication unavailable")
+		refuse(w, r, http.StatusInternalServerError, d.ep, d.hostName, "authentication unavailable")
 		return
 	}
 	verifier := oidc.GenerateVerifier()
@@ -621,7 +638,7 @@ func (d *dataOIDC) handleCallback(w http.ResponseWriter, r *http.Request) {
 		// The error text comes from the query string, so it is logged, not
 		// echoed in the response.
 		log.Warn().Str("host", d.hostName).Str("error", clipLog(e, 200)).Msg("oidc: identity provider returned a login error")
-		refuse(w, http.StatusUnauthorized, d.ep, d.hostName, "login failed")
+		refuse(w, r, http.StatusUnauthorized, d.ep, d.hostName, "login failed")
 		return
 	}
 	code, state := q.Get("code"), q.Get("state")
@@ -630,16 +647,16 @@ func (d *dataOIDC) handleCallback(w http.ResponseWriter, r *http.Request) {
 	clearSignedCookie(w, oidcStateCookie)
 	if !ok || st.Exp < time.Now().Unix() || state == "" ||
 		subtle.ConstantTimeCompare([]byte(st.State), []byte(state)) != 1 {
-		refuse(w, http.StatusBadRequest, d.ep, d.hostName, "invalid login state")
+		refuse(w, r, http.StatusBadRequest, d.ep, d.hostName, "invalid login state")
 		return
 	}
 	client, err := d.client(r.Context(), r.Host)
 	if err != nil {
 		if errors.Is(err, errOIDCHostNotConfigured) {
-			refuse(w, http.StatusNotFound, d.ep, d.hostName, "no such host")
+			refuse(w, r, http.StatusNotFound, d.ep, d.hostName, "no such host")
 			return
 		}
-		refuse(w, http.StatusBadGateway, d.ep, d.hostName, "authentication unavailable")
+		refuse(w, r, http.StatusBadGateway, d.ep, d.hostName, "authentication unavailable")
 		return
 	}
 	claims, err := client.Exchange(r.Context(), code, st.Verifier, st.Nonce)
@@ -649,15 +666,15 @@ func (d *dataOIDC) handleCallback(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(err, oidc.ErrEmailNotVerified) {
 			// The provider's requireVerifiedEmail is set: an unverified email is
 			// never asserted upstream as X-Forwarded-User / X-Forwarded-Email.
-			refuse(w, http.StatusUnauthorized, d.ep, d.hostName, "sign-in refused: the identity provider has not verified the email address of this account")
+			refuse(w, r, http.StatusUnauthorized, d.ep, d.hostName, "sign-in refused: the identity provider has not verified the email address of this account")
 			return
 		}
-		refuse(w, http.StatusUnauthorized, d.ep, d.hostName, "authentication failed")
+		refuse(w, r, http.StatusUnauthorized, d.ep, d.hostName, "authentication failed")
 		return
 	}
 	if !d.authorized(claims.Groups) {
 		countDenial(r, "auth-oidc")
-		refuse(w, http.StatusForbidden, d.ep, d.hostName, "forbidden")
+		refuse(w, r, http.StatusForbidden, d.ep, d.hostName, "forbidden")
 		return
 	}
 	setSignedCookie(w, oidcSessionCookie, macLabelSSOSession, oidcSession{

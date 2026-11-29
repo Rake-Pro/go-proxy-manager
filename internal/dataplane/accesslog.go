@@ -143,6 +143,11 @@ func (r *logRing) recent() []AccessEntry {
 	return out
 }
 
+// statusClientClosed is the status recorded (access log, metrics,
+// analytics) for a request whose client went away before the upstream sent
+// response headers: nginx's 499 "client closed request". It is never sent.
+const statusClientClosed = 499
+
 // responseObserver wraps an http.ResponseWriter to capture the status code and
 // body byte count for access logging, while transparently forwarding the
 // optional interfaces the reverse proxy relies on: Flusher (streaming/SSE),
@@ -254,10 +259,15 @@ func (s *Server) observe(next http.Handler) http.Handler {
 		// capture, log line, and slow-warn decision below must agree.
 		accessLog := s.accessLog.Load()
 
+		// Active is read once: the collector can be switched on between two
+		// reads, and the host label, the note and the event below must agree.
+		sink := analyticsSink()
+		active := sink != nil && sink.Active()
+
 		// The matched proxy host, resolved once: the debug headers and the metric
 		// labels want the same answer, and lookup is a map hit.
 		hostName := ""
-		if s.debugHeaders || mh != nil || analyticsActive() {
+		if s.debugHeaders || mh != nil || active {
 			if rt := s.current(); rt != nil {
 				if hh, ok := rt.lookup(r.Host); ok {
 					hostName = hh.host
@@ -291,16 +301,14 @@ func (s *Server) observe(next http.Handler) http.Handler {
 			}
 		}
 		// The request note: one small allocation per observed request, only
-		// while a collector or the access log is switched on. The tiers write the
-		// denial reason and signature into it; the analytics event and the log
-		// entry below are built after the handler returns.
-		sink := analyticsSink()
+		// while something below records the request (a collector, the access
+		// log, the slow-request warning, the metrics). The tiers write the
+		// denial reason and signature into it, the reverse proxy a client abort;
+		// the event, the counters and the log entry are built after the handler
+		// returns.
 		var meta *reqMeta
 		var origPath, origQuery string
-		// Active is read once: the collector can be switched on between two
-		// reads, and the event below needs the note this decision allocates.
-		active := sink != nil && sink.Active()
-		if accessLog || active {
+		if accessLog || active || mh != nil || s.slowThreshold > 0 {
 			meta = &reqMeta{}
 			r = withReqMeta(r, meta)
 		}
@@ -316,11 +324,18 @@ func (s *Server) observe(next http.Handler) http.Handler {
 		next.ServeHTTP(obs, r)
 
 		dur := time.Since(start)
+		status := obs.status
+		switch {
+		case meta != nil && meta.clientClosed && !obs.wrote:
+			// The client went away before the upstream answered and nothing was
+			// written (nginx's 499); the hijack that closed the connection is
+			// not an upgrade.
+			status = statusClientClosed
+			obs.hijacked = false
+		case status == 0:
+			status = http.StatusOK // handler wrote nothing / hijacked
+		}
 		if mh != nil {
-			status := obs.status
-			if status == 0 {
-				status = http.StatusOK
-			}
 			label := hostName
 			if label == "" {
 				label = unknownHostLabel
@@ -340,10 +355,6 @@ func (s *Server) observe(next http.Handler) http.Handler {
 		slow := s.slowThreshold > 0 && dur >= s.slowThreshold
 		if sink == nil && !accessLog && !slow {
 			return
-		}
-		status := obs.status
-		if status == 0 {
-			status = http.StatusOK // handler wrote nothing / hijacked
 		}
 		// Derived once for the analytics event and the log line alike.
 		clientIP := s.clientIPOf(r)

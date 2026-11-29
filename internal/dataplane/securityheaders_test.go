@@ -219,7 +219,7 @@ func TestSecurityHeadersOnGateHandlers(t *testing.T) {
 		ep := inlinePages(t, map[string]string{"403": "<h1>denied</h1>"})
 		rec := httptest.NewRecorder()
 		w := withSecurityHeaders(rec, hdrs)
-		refuse(w, http.StatusForbidden, ep, "m", "forbidden")
+		refuse(w, hostReq("app.example.com"), http.StatusForbidden, ep, "m", "forbidden")
 		if rec.Code != http.StatusForbidden {
 			t.Fatalf("status = %d, want 403", rec.Code)
 		}

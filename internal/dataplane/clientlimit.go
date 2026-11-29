@@ -146,7 +146,7 @@ func (s *Server) refuseInFlight(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Retry-After", "1")
 	countDenial(r, "in-flight-limit")
-	serveErrorPage(w, http.StatusTooManyRequests, ep, host, func() {
+	serveErrorPage(w, r, http.StatusTooManyRequests, ep, host, func() {
 		http.Error(w, http.StatusText(http.StatusTooManyRequests), http.StatusTooManyRequests)
 	})
 }

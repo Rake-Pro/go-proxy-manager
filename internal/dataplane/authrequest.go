@@ -156,7 +156,7 @@ func (p *authRequestProxy) handler(clientIP func(*http.Request) net.IP, allowNet
 		resp, err := p.authenticate(r)
 		if err != nil {
 			log.Warn().Str("host", hostName).Err(err).Msg("auth subrequest failed")
-			refuse(w, http.StatusBadGateway, ep, hostName, "authentication backend unavailable")
+			refuse(w, r, http.StatusBadGateway, ep, hostName, "authentication backend unavailable")
 			return
 		}
 		defer drainClose(resp.Body)
@@ -180,10 +180,10 @@ func (p *authRequestProxy) handler(clientIP func(*http.Request) net.IP, allowNet
 		case resp.StatusCode == http.StatusForbidden:
 			// Authenticated but not authorized for this application.
 			countDenial(r, "auth-request")
-			refuse(w, http.StatusForbidden, ep, hostName, "forbidden")
+			refuse(w, r, http.StatusForbidden, ep, hostName, "forbidden")
 		default:
 			log.Warn().Str("host", hostName).Int("status", resp.StatusCode).Msg("unexpected auth subrequest status")
-			refuse(w, http.StatusBadGateway, ep, hostName, "authentication backend error")
+			refuse(w, r, http.StatusBadGateway, ep, hostName, "authentication backend error")
 		}
 	})
 }

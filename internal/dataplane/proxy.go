@@ -11,6 +11,7 @@ import (
 	"net/http/httputil"
 	"net/textproto"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -36,8 +37,9 @@ var dataplaneTransport = &http.Transport{
 	IdleConnTimeout:       90 * time.Second,
 	TLSHandshakeTimeout:   10 * time.Second,
 	ExpectContinueTimeout: 1 * time.Second,
-	// Upstream response headers are capped like the listeners' request
-	// headers (1 MiB) rather than at the 10 MiB transport default.
+	// Upstream response headers are capped at 1 MiB (the most the listeners
+	// accept for request headers, see MaxMaxHeaderBytes) rather than at the
+	// 10 MiB transport default.
 	MaxResponseHeaderBytes: 1 << 20,
 	// The reverse proxy must not transparently gunzip upstream bodies (CPU cost,
 	// and it strips Content-Length, forcing the flush-per-write chunked path).
@@ -105,8 +107,9 @@ func (p *bufferPool) Put(b []byte) {
 // newReverseProxy builds the terminal reverse-proxy handler for an upstream.
 // WebSocket upgrades are carried transparently by httputil.ReverseProxy when the
 // request advertises them (the per-host toggle gates whether Upgrade is offered).
-// transport is the host's RoundTripper from transportFor (nil means the shared
-// pooled transport). ep is the host's compiled errorPages override (nil if it
+// transport is the upstream's RoundTripper from registry.upstreamTransport
+// (transportFor, or the pinned transport of an upstream with
+// tls.pinnedCertSHA256; nil means the shared pooled transport). ep is the host's compiled errorPages override (nil if it
 // has none); it drives
 // the custom page for a 502/504 upstream-unreachable response and, when
 // configured, InterceptUpstream replacement of the upstream's own error body.
@@ -136,10 +139,12 @@ func newReverseProxy(up model.Upstream, hostName string, transport http.RoundTri
 // A member's own upstream.path / upstream.hostHeader are applied per attempt by
 // the groupTransport (which is the only layer that knows which candidate a
 // request actually went to), not here.
-func newGroupReverseProxy(gh *groupHealth, hostName string, transport http.RoundTripper, identityHeaders []string, ep *compiledErrorPages, strip []string) http.Handler {
+// members maps each pinned member to its own pinned transport (nil when no
+// member is pinned); every other member rides transport.
+func newGroupReverseProxy(gh *groupHealth, hostName string, transport http.RoundTripper, members map[*upstreamHealth]http.RoundTripper, identityHeaders []string, ep *compiledErrorPages, strip []string) http.Handler {
 	first := gh.ups[0]
 	target := &url.URL{Scheme: first.up.Scheme, Host: first.addr}
-	return newProxyWith(target, &groupTransport{gh: gh, base: transport}, hostName, identityHeaders, ep, strip, "")
+	return newProxyWith(target, &groupTransport{gh: gh, base: transport, members: members}, hostName, identityHeaders, ep, strip, "")
 }
 
 // reassertIdentity re-applies the identity headers gpm itself set on the inbound
@@ -301,9 +306,28 @@ func newProxyWith(target *url.URL, transport http.RoundTripper, hostName string,
 			setForwardedClient(pr)
 			applyHostHeader(pr.Out, hostHeader, pr.In.Host)
 			reassertIdentity(pr, identityHeaders)
+			// The ErrorHandler and ModifyResponse see only this outbound request,
+			// whose Host is the one sent upstream; an error page prints the host
+			// the client asked for (see errorPageHost).
+			pr.Out = pr.Out.WithContext(context.WithValue(pr.Out.Context(), routedHostKey{}, routedHost(pr.In.Host)))
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-			log.Warn().Str("host", hostName).Str("path", logPath(r.URL.Path)).Err(err).Msg("upstream error")
+			if clientClosed(r, err) {
+				// Nobody is waiting for an answer: not an upstream failure, so no
+				// error page, no warning and no upstream-error count. The access
+				// log records 499 (see responseObserver).
+				log.Debug().Str("host", hostName).Str("path", logPath(r.URL.Path)).
+					Msg("client closed the request before the upstream responded")
+				noteClientClosed(w, r)
+				return
+			}
+			ev := log.Warn().Str("host", hostName).Str("path", logPath(r.URL.Path)).Err(err)
+			if fp, ok := pinMismatch(err); ok {
+				// A pinned upstream presented a certificate whose fingerprint is not
+				// pinned: name it, so the operator can compare it with the config.
+				ev = ev.Str("presentedCertSHA256", fp)
+			}
+			ev.Msg("upstream error")
 			if mh := metricsHook(); mh != nil {
 				mh.UpstreamError(hostName)
 			}
@@ -314,7 +338,7 @@ func newProxyWith(target *url.URL, transport http.RoundTripper, hostName string,
 			if isUpstreamTimeout(err) {
 				status = http.StatusGatewayTimeout
 			}
-			serveErrorPage(w, status, ep, hostName, func() {
+			serveErrorPage(w, r, status, ep, hostName, func() {
 				w.WriteHeader(status)
 			})
 		},
@@ -389,6 +413,49 @@ func (t *interimTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 		return relay(code, h)
 	}
 	return t.base.RoundTrip(req)
+}
+
+// clientClosed reports whether err ended the upstream round trip only because
+// the client went away first: the client's connection (HTTP/1.1) or stream
+// (HTTP/2 RST_STREAM) closed, which is what cancels the request context.
+//
+// That holds because nothing on the request path derives a context of its own
+// from the request's: no per-request or per-upstream deadline (upstream
+// timeouts are transport dial and response-header timeouts, which fail with a
+// net.Error, not a cancellation), a reload or a shutdown never cancels an
+// in-flight request (Shutdown waits; a reload closes only idle pools and
+// hijacked tunnels), and a group retry stops on, but never causes, a
+// cancellation. A context of gpm's own on this path would end in
+// DeadlineExceeded or need adding here.
+//
+// The one listener deadline that also cancels the context is the HTTP/1.1
+// read deadline of a request body (bodyIdleTimeout): that is gpm timing a
+// stalled upload out, so it keeps its status. err must be a cancellation as
+// well, so an upstream that failed on its own (refused, reset, TLS, pin) stays
+// a 502 even when the client leaves a moment later.
+func clientClosed(r *http.Request, err error) bool {
+	if !errors.Is(err, context.Canceled) || !errors.Is(r.Context().Err(), context.Canceled) {
+		return false
+	}
+	if b, ok := r.Body.(*idleBody); ok && b.timedOut() {
+		return false
+	}
+	return true
+}
+
+// noteClientClosed records a client abort for the access log and closes an
+// HTTP/1.1 connection without a response: with nothing written the server
+// would send an implicit 200 to a client that may only have half-closed. An
+// HTTP/2 stream the client reset takes no more frames, so it needs nothing.
+func noteClientClosed(w http.ResponseWriter, r *http.Request) {
+	if m := reqMetaOf(r); m != nil {
+		m.clientClosed = true
+	}
+	if r.ProtoMajor == 1 {
+		if c, _, err := http.NewResponseController(w).Hijack(); err == nil {
+			_ = c.Close()
+		}
+	}
 }
 
 // isUpstreamTimeout reports whether err represents a timeout waiting on the
@@ -577,6 +644,9 @@ type idleBody struct {
 	rc   *http.ResponseController
 	mu   sync.Mutex
 	done bool
+	// deadline records that a read failed on the read deadline, gpm's own
+	// timeout (see clientClosed).
+	deadline bool
 }
 
 func (b *idleBody) Read(p []byte) (int, error) {
@@ -589,9 +659,16 @@ func (b *idleBody) Read(p []byte) (int, error) {
 	if err != nil {
 		b.mu.Lock()
 		b.done = true
+		b.deadline = b.deadline || errors.Is(err, os.ErrDeadlineExceeded)
 		b.mu.Unlock()
 	}
 	return n, err
+}
+
+func (b *idleBody) timedOut() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.deadline
 }
 
 func (b *idleBody) Close() error {

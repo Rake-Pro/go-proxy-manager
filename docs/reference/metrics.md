@@ -44,15 +44,15 @@ every third-party dependency has to earn its place.
 | Metric | Type | Labels |
 |--------|------|--------|
 | `gpm_build_info` | gauge | `version`, `commit`, `go` |
-| `gpm_http_requests_total` | counter | `host`, `method` (`GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`, `CONNECT`, else `other`), `status` (class, e.g. `2xx`) |
+| `gpm_http_requests_total` | counter | `host`, `method` (`GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`, `CONNECT`, else `other`), `status` (class, e.g. `2xx`; a client that closed the request before the upstream answered is recorded as `499`, class `4xx`) |
 | `gpm_http_request_duration_seconds` | histogram | `host` |
 | `gpm_http_requests_in_flight` | gauge | none |
 | `gpm_http_request_bytes_total` | counter | `host` |
 | `gpm_http_response_bytes_total` | counter | `host` |
-| `gpm_http_upstream_errors_total` | counter | `host` |
+| `gpm_http_upstream_errors_total` | counter | `host` (an upstream that failed: the generated `502`/`504`; a client that closed the request first is not counted, see [499](../concepts/request-pipeline.md#when-the-client-goes-away-first-499). With the default unbounded `-upstream-response-header-timeout`, a hung upstream whose clients give up therefore shows no upstream errors, only `499`s; set that flag or `timeouts.readSeconds` on the host to get a `504` and a count, or alert on the `4xx` rate per host) |
 | `gpm_http_websocket_upgrades_total` | counter | `host` |
 | `gpm_maintenance_responses_total` | counter | `host` (the 503 a host in maintenance answers with; also counted in `gpm_http_requests_total` as `5xx`) |
-| `gpm_denials_total` | counter | `host`, `reason` (`rate-limit`, `in-flight-limit`, `access-list`, `access-list-any`, `access-list-auth`, `guard`, `geo`, `bouncer`, `path-block`, `auth-forward`, `auth-request`, `auth-oidc`, `auth-client-cert`, `auth-basic`). An `accessListsMode: any` group that refuses reports `geo` when a member has geo rules and no GeoIP database is loaded, else `access-list-any` |
+| `gpm_denials_total` | counter | `host`, `reason` (`rate-limit`, `in-flight-limit`, `access-list`, `access-list-any`, `access-list-auth`, `guard`, `geo`, `bouncer`, `path-block`, `auth-forward`, `auth-request`, `auth-oidc`, `auth-client-cert`, `auth-basic`, `connect` for a refused `CONNECT`). An `accessListsMode: any` group that refuses reports `geo` when a member has geo rules and no GeoIP database is loaded, else `access-list-any` |
 | `gpm_stream_connections_active` | gauge | `host` |
 | `gpm_stream_connections_total` | counter | `host` |
 | `gpm_acme_certificate_expiry_timestamp_seconds` | gauge | `certificate` |

@@ -561,7 +561,7 @@ func buildChainInline(proxy http.Handler, host model.ProxyHost, inline inlineCha
 		log.Error().Str("host", host.Name).Str("unresolved", missing).
 			Msg("dataplane: host references a middleware or access list that does not exist; serving 503 rather than dropping the gate")
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			serveErrorPage(w, http.StatusServiceUnavailable, ep, host.Name, func() {
+			serveErrorPage(w, r, http.StatusServiceUnavailable, ep, host.Name, func() {
 				http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
 			})
 		})
@@ -774,7 +774,7 @@ func authHandlerFor(a model.AuthMiddleware, host model.ProxyHost, reg *registry,
 			}
 		}
 		countDenial(r, "auth-client-cert")
-		refuse(w, http.StatusUnauthorized, ep, host.Name, "authentication required")
+		refuse(w, r, http.StatusUnauthorized, ep, host.Name, "authentication required")
 	})
 }
 
@@ -808,6 +808,12 @@ func passThroughGate(gate, next http.Handler) http.Handler {
 			return
 		}
 		if ig.owns(r.URL.Path) {
+			// The gate answers its own path and the route's upstream is never
+			// contacted, so the debug header naming that upstream (set before
+			// routing, see Server.observe) is dropped. Responses the tiers
+			// write themselves (401, 403, 429, 503) keep it: it names the
+			// route's upstream, not proof that it was reached.
+			w.Header().Del("X-GPM-Upstream")
 			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), passThroughKey{}, ig.Handler)))
 			return
 		}

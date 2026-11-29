@@ -121,8 +121,8 @@ func compileErrorPages(cfg model.ErrorPagesConfig, certDir string) (*compiledErr
 }
 
 // warmErrorPage runs model.CheckErrorPageTemplate, then executes tmpl once
-// through the capped render with the longest field values gpm supplies (an
-// object name of 253 bytes, the longest status text, a 16-character request
+// through the capped render with the longest field values gpm supplies (a
+// host name of maxErrorPageHost bytes, the longest status text, a 16-character request
 // ID), so html/template's escaping and any execution error happen here.
 // Reaching the output cap is not an error here: the request path falls back
 // for that page as it always has.
@@ -137,7 +137,7 @@ func warmErrorPage(tmpl *template.Template) error {
 	return nil
 }
 
-var warmHost = strings.Repeat("h", 253)
+var warmHost = strings.Repeat("h", maxErrorPageHost)
 
 // globalErrorPages is the settings-level compiled pages, set once per config
 // reload via SetErrorPages and consulted live by every host that does not
@@ -220,18 +220,64 @@ func renderTemplate(tmpl *template.Template, status int, host, requestID string)
 	return buf.Bytes(), nil
 }
 
+// routedHostKey carries the inbound request's routed host name onto the
+// outbound request the reverse proxy builds (see newProxyWith), whose own Host
+// is the one sent upstream and may differ (upstream.hostHeader).
+type routedHostKey struct{}
+
+// maxErrorPageHost is the longest request host an error page prints: the
+// longest DNS name. Anything longer is not a name gpm routes.
+const maxErrorPageHost = 253
+
+// errorPageHost is the template's .Host for r: the request's host name as the
+// router matched it (hostKey: lower-case, port stripped), never the proxy
+// host's object name, which can encode how the backend is organised. The value
+// comes from the client, so it is printed only when it is a valid Host header
+// (validHostHeader: visible ASCII, no path or userinfo characters) of at most
+// maxErrorPageHost bytes and not an IPv6 literal, and html/template escapes it
+// like any other field; anything else renders as the empty string.
+func errorPageHost(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	if h, ok := r.Context().Value(routedHostKey{}).(string); ok {
+		return h
+	}
+	return routedHost(r.Host)
+}
+
+// routedHost normalises a client Host header for errorPageHost.
+func routedHost(host string) string {
+	if !validHostHeader(host) {
+		return ""
+	}
+	if strings.HasPrefix(host, "[") {
+		// The router matches an IPv6 literal by a truncated key (hostKey
+		// stops at the first colon), so the literal need not be one of the
+		// host's domains, and the domains are not known here: print none.
+		return ""
+	}
+	h := hostKey(host)
+	if len(h) > maxErrorPageHost {
+		return ""
+	}
+	return h
+}
+
 // serveErrorPage writes a gpm-generated error response for status: the
 // resolved custom template (hostEP override, else the settings-level pages)
 // when one is configured, or writeDefault - today's exact plain-text output -
 // when neither is. This is the single seam that keeps an unconfigured host's
-// error output byte-identical to its pre-feature behaviour.
-func serveErrorPage(w http.ResponseWriter, status int, hostEP *compiledErrorPages, host string, writeDefault func()) {
+// error output byte-identical to its pre-feature behaviour. host is the proxy
+// host's object name, for the log line only; the page prints the request's
+// host (errorPageHost).
+func serveErrorPage(w http.ResponseWriter, r *http.Request, status int, hostEP *compiledErrorPages, host string, writeDefault func()) {
 	tmpl := resolveTemplate(hostEP, status)
 	if tmpl == nil {
 		writeDefault()
 		return
 	}
-	body, err := renderTemplate(tmpl, status, host, w.Header().Get("X-GPM-Request-Id"))
+	body, err := renderTemplate(tmpl, status, errorPageHost(r), w.Header().Get("X-GPM-Request-Id"))
 	if err != nil {
 		log.Error().Err(err).Int("status", status).Str("host", host).
 			Msg("dataplane: error page template execution failed; falling back to default")
@@ -260,8 +306,8 @@ func serveErrorPage(w http.ResponseWriter, status int, hostEP *compiledErrorPage
 // Only TERMINAL refusals go through here. A redirect into a sign-in flow (OIDC
 // 302, the auth-request outpost redirect) is not an error page, and a response
 // proxied from the identity provider is the IdP's to own, not gpm's.
-func refuse(w http.ResponseWriter, status int, ep *compiledErrorPages, host, body string) {
-	serveErrorPage(w, status, ep, host, func() { http.Error(w, body, status) })
+func refuse(w http.ResponseWriter, r *http.Request, status int, ep *compiledErrorPages, host, body string) {
+	serveErrorPage(w, r, status, ep, host, func() { http.Error(w, body, status) })
 }
 
 // wantsUpstreamIntercept reports whether status is configured (in hostEP if it
@@ -293,7 +339,7 @@ func interceptUpstreamResponse(resp *http.Response, hostEP *compiledErrorPages, 
 	// No response writer here (this runs inside the reverse proxy's
 	// ModifyResponse, before headers reach the client), so RequestID is left
 	// empty - the template must treat it as optional, per its documented contract.
-	body, err := renderTemplate(tmpl, resp.StatusCode, host, "")
+	body, err := renderTemplate(tmpl, resp.StatusCode, errorPageHost(resp.Request), "")
 	if err != nil {
 		log.Error().Err(err).Int("status", resp.StatusCode).Str("host", host).
 			Msg("dataplane: error page template execution failed for interceptUpstream; passing upstream body through")
