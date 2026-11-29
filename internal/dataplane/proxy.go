@@ -11,6 +11,7 @@ import (
 	"net/http/httputil"
 	"net/textproto"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -305,8 +306,21 @@ func newProxyWith(target *url.URL, transport http.RoundTripper, hostName string,
 			setForwardedClient(pr)
 			applyHostHeader(pr.Out, hostHeader, pr.In.Host)
 			reassertIdentity(pr, identityHeaders)
+			// The ErrorHandler and ModifyResponse see only this outbound request,
+			// whose Host is the one sent upstream; an error page prints the host
+			// the client asked for (see errorPageHost).
+			pr.Out = pr.Out.WithContext(context.WithValue(pr.Out.Context(), routedHostKey{}, routedHost(pr.In.Host)))
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			if clientClosed(r, err) {
+				// Nobody is waiting for an answer: not an upstream failure, so no
+				// error page, no warning and no upstream-error count. The access
+				// log records 499 (see responseObserver).
+				log.Debug().Str("host", hostName).Str("path", logPath(r.URL.Path)).
+					Msg("client closed the request before the upstream responded")
+				noteClientClosed(w, r)
+				return
+			}
 			ev := log.Warn().Str("host", hostName).Str("path", logPath(r.URL.Path)).Err(err)
 			if fp, ok := pinMismatch(err); ok {
 				// A pinned upstream presented a certificate whose fingerprint is not
@@ -324,7 +338,7 @@ func newProxyWith(target *url.URL, transport http.RoundTripper, hostName string,
 			if isUpstreamTimeout(err) {
 				status = http.StatusGatewayTimeout
 			}
-			serveErrorPage(w, status, ep, hostName, func() {
+			serveErrorPage(w, r, status, ep, hostName, func() {
 				w.WriteHeader(status)
 			})
 		},
@@ -399,6 +413,49 @@ func (t *interimTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 		return relay(code, h)
 	}
 	return t.base.RoundTrip(req)
+}
+
+// clientClosed reports whether err ended the upstream round trip only because
+// the client went away first: the client's connection (HTTP/1.1) or stream
+// (HTTP/2 RST_STREAM) closed, which is what cancels the request context.
+//
+// That holds because nothing on the request path derives a context of its own
+// from the request's: no per-request or per-upstream deadline (upstream
+// timeouts are transport dial and response-header timeouts, which fail with a
+// net.Error, not a cancellation), a reload or a shutdown never cancels an
+// in-flight request (Shutdown waits; a reload closes only idle pools and
+// hijacked tunnels), and a group retry stops on, but never causes, a
+// cancellation. A context of gpm's own on this path would end in
+// DeadlineExceeded or need adding here.
+//
+// The one listener deadline that also cancels the context is the HTTP/1.1
+// read deadline of a request body (bodyIdleTimeout): that is gpm timing a
+// stalled upload out, so it keeps its status. err must be a cancellation as
+// well, so an upstream that failed on its own (refused, reset, TLS, pin) stays
+// a 502 even when the client leaves a moment later.
+func clientClosed(r *http.Request, err error) bool {
+	if !errors.Is(err, context.Canceled) || !errors.Is(r.Context().Err(), context.Canceled) {
+		return false
+	}
+	if b, ok := r.Body.(*idleBody); ok && b.timedOut() {
+		return false
+	}
+	return true
+}
+
+// noteClientClosed records a client abort for the access log and closes an
+// HTTP/1.1 connection without a response: with nothing written the server
+// would send an implicit 200 to a client that may only have half-closed. An
+// HTTP/2 stream the client reset takes no more frames, so it needs nothing.
+func noteClientClosed(w http.ResponseWriter, r *http.Request) {
+	if m := reqMetaOf(r); m != nil {
+		m.clientClosed = true
+	}
+	if r.ProtoMajor == 1 {
+		if c, _, err := http.NewResponseController(w).Hijack(); err == nil {
+			_ = c.Close()
+		}
+	}
 }
 
 // isUpstreamTimeout reports whether err represents a timeout waiting on the
@@ -587,6 +644,9 @@ type idleBody struct {
 	rc   *http.ResponseController
 	mu   sync.Mutex
 	done bool
+	// deadline records that a read failed on the read deadline, gpm's own
+	// timeout (see clientClosed).
+	deadline bool
 }
 
 func (b *idleBody) Read(p []byte) (int, error) {
@@ -599,9 +659,16 @@ func (b *idleBody) Read(p []byte) (int, error) {
 	if err != nil {
 		b.mu.Lock()
 		b.done = true
+		b.deadline = b.deadline || errors.Is(err, os.ErrDeadlineExceeded)
 		b.mu.Unlock()
 	}
 	return n, err
+}
+
+func (b *idleBody) timedOut() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.deadline
 }
 
 func (b *idleBody) Close() error {

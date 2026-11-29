@@ -122,6 +122,6 @@ func basicAuthGateWith(gate *authGate, spec model.AuthMiddleware, realm string, 
 		// must still get the credential prompt.
 		w.Header().Set("WWW-Authenticate", challenge)
 		countDenial(r, "auth-basic")
-		refuse(w, http.StatusUnauthorized, ep, host, "authentication required")
+		refuse(w, r, http.StatusUnauthorized, ep, host, "authentication required")
 	})
 }

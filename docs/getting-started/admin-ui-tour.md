@@ -268,6 +268,7 @@ Every list has the same filter box.
   (private and unknown addresses stay blank); the CSV export gains the same
   column and the JSON log line a `country` field.
 - A request that an access-control tier refused carries the reason in a `deny` field on the JSON log line and on each `GET /api/logs` entry (omitted when nothing refused it). The reasons are the denial reasons listed under [`gpm_denials_total`](../reference/metrics.md).
+- Status `499` means the client closed the request before the upstream answered: nothing was sent, and it is not an upstream error ([details](../concepts/request-pipeline.md#when-the-client-goes-away-first-499)). It sorts and filters with `4xx`.
 - Host, path, client and country cells copy on hover: a small copy button
   appears on the row; a path with control characters is copied percent-encoded.
 - `client` matches by address: a CIDR (`client:10.0.0.0/8`,

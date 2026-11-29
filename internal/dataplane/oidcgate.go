@@ -574,7 +574,7 @@ func (d *dataOIDC) handler(next http.Handler) http.Handler {
 		if _, ok := d.domains[hostKey(r.Host)]; !ok {
 			log.Warn().Str("host", d.hostName).Str("requestHost", clipLog(r.Host, logHostMax)).
 				Msg("oidc: request host is not a configured domain of this host")
-			refuse(w, http.StatusNotFound, d.ep, d.hostName, "no such host")
+			refuse(w, r, http.StatusNotFound, d.ep, d.hostName, "no such host")
 			return
 		}
 		if d.owns(r.URL.Path) {
@@ -586,7 +586,7 @@ func (d *dataOIDC) handler(next http.Handler) http.Handler {
 			sess.IdP == d.idpName && sess.Iat >= ssoRevokedAt() && (sess.EmailVerified || !d.cfgTmpl.RequireVerifiedEmail) {
 			if !d.authorized(sess.Groups) {
 				countDenial(r, "auth-oidc")
-				refuse(w, http.StatusForbidden, d.ep, d.hostName, "forbidden")
+				refuse(w, r, http.StatusForbidden, d.ep, d.hostName, "forbidden")
 				return
 			}
 			injectSSOIdentity(r, sess)
@@ -606,21 +606,21 @@ func (d *dataOIDC) beginLogin(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		if errors.Is(err, errOIDCHostNotConfigured) {
 			log.Warn().Str("host", d.hostName).Str("requestHost", clipLog(r.Host, logHostMax)).Msg("oidc: refusing login for an unconfigured request host")
-			refuse(w, http.StatusNotFound, d.ep, d.hostName, "no such host")
+			refuse(w, r, http.StatusNotFound, d.ep, d.hostName, "no such host")
 			return
 		}
 		log.Warn().Str("host", d.hostName).Err(err).Msg("oidc discovery failed")
-		refuse(w, http.StatusBadGateway, d.ep, d.hostName, "authentication unavailable")
+		refuse(w, r, http.StatusBadGateway, d.ep, d.hostName, "authentication unavailable")
 		return
 	}
 	state, err := oidc.NewState()
 	if err != nil {
-		refuse(w, http.StatusInternalServerError, d.ep, d.hostName, "authentication unavailable")
+		refuse(w, r, http.StatusInternalServerError, d.ep, d.hostName, "authentication unavailable")
 		return
 	}
 	nonce, err := oidc.NewNonce()
 	if err != nil {
-		refuse(w, http.StatusInternalServerError, d.ep, d.hostName, "authentication unavailable")
+		refuse(w, r, http.StatusInternalServerError, d.ep, d.hostName, "authentication unavailable")
 		return
 	}
 	verifier := oidc.GenerateVerifier()
@@ -638,7 +638,7 @@ func (d *dataOIDC) handleCallback(w http.ResponseWriter, r *http.Request) {
 		// The error text comes from the query string, so it is logged, not
 		// echoed in the response.
 		log.Warn().Str("host", d.hostName).Str("error", clipLog(e, 200)).Msg("oidc: identity provider returned a login error")
-		refuse(w, http.StatusUnauthorized, d.ep, d.hostName, "login failed")
+		refuse(w, r, http.StatusUnauthorized, d.ep, d.hostName, "login failed")
 		return
 	}
 	code, state := q.Get("code"), q.Get("state")
@@ -647,16 +647,16 @@ func (d *dataOIDC) handleCallback(w http.ResponseWriter, r *http.Request) {
 	clearSignedCookie(w, oidcStateCookie)
 	if !ok || st.Exp < time.Now().Unix() || state == "" ||
 		subtle.ConstantTimeCompare([]byte(st.State), []byte(state)) != 1 {
-		refuse(w, http.StatusBadRequest, d.ep, d.hostName, "invalid login state")
+		refuse(w, r, http.StatusBadRequest, d.ep, d.hostName, "invalid login state")
 		return
 	}
 	client, err := d.client(r.Context(), r.Host)
 	if err != nil {
 		if errors.Is(err, errOIDCHostNotConfigured) {
-			refuse(w, http.StatusNotFound, d.ep, d.hostName, "no such host")
+			refuse(w, r, http.StatusNotFound, d.ep, d.hostName, "no such host")
 			return
 		}
-		refuse(w, http.StatusBadGateway, d.ep, d.hostName, "authentication unavailable")
+		refuse(w, r, http.StatusBadGateway, d.ep, d.hostName, "authentication unavailable")
 		return
 	}
 	claims, err := client.Exchange(r.Context(), code, st.Verifier, st.Nonce)
@@ -666,15 +666,15 @@ func (d *dataOIDC) handleCallback(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(err, oidc.ErrEmailNotVerified) {
 			// The provider's requireVerifiedEmail is set: an unverified email is
 			// never asserted upstream as X-Forwarded-User / X-Forwarded-Email.
-			refuse(w, http.StatusUnauthorized, d.ep, d.hostName, "sign-in refused: the identity provider has not verified the email address of this account")
+			refuse(w, r, http.StatusUnauthorized, d.ep, d.hostName, "sign-in refused: the identity provider has not verified the email address of this account")
 			return
 		}
-		refuse(w, http.StatusUnauthorized, d.ep, d.hostName, "authentication failed")
+		refuse(w, r, http.StatusUnauthorized, d.ep, d.hostName, "authentication failed")
 		return
 	}
 	if !d.authorized(claims.Groups) {
 		countDenial(r, "auth-oidc")
-		refuse(w, http.StatusForbidden, d.ep, d.hostName, "forbidden")
+		refuse(w, r, http.StatusForbidden, d.ep, d.hostName, "forbidden")
 		return
 	}
 	setSignedCookie(w, oidcSessionCookie, macLabelSSOSession, oidcSession{

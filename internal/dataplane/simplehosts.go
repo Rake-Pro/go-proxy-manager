@@ -62,7 +62,7 @@ func newParkedHandler(h model.ParkedHost) *parkedHandler {
 // configured (a ParkedHost has no errorPages override of its own), falling back
 // to the historical plain-text status body otherwise.
 func (h *parkedHandler) serve(w http.ResponseWriter, r *http.Request) {
-	serveErrorPage(w, h.status, nil, h.name, func() {
+	serveErrorPage(w, r, h.status, nil, h.name, func() {
 		http.Error(w, http.StatusText(h.status), h.status)
 	})
 }

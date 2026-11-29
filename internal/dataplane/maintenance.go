@@ -108,7 +108,7 @@ func serveMaintenance(w http.ResponseWriter, r *http.Request, ep *compiledErrorP
 		h.MaintenanceResponse(host)
 	}
 	w.Header().Set("Retry-After", strconv.Itoa(currentMaintenance().EffectiveRetryAfter()))
-	serveErrorPage(w, maintenanceStatus, ep, host, func() {
+	serveErrorPage(w, r, maintenanceStatus, ep, host, func() {
 		writeDefaultMaintenance(w, r)
 	})
 }

@@ -876,5 +876,5 @@ func (b *bouncer) deny(w http.ResponseWriter, r *http.Request, hostName string, 
 		plain()
 		return
 	}
-	serveErrorPage(w, b.denyStatus, ep, hostName, plain)
+	serveErrorPage(w, r, b.denyStatus, ep, hostName, plain)
 }

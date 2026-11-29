@@ -134,7 +134,7 @@ func TestMaintenanceUsesConfiguredErrorPage(t *testing.T) {
 	rt := maintenanceRouter(t, true)
 
 	rec := serveOn(rt, true, "GET", "https://down.example.com/", "down.example.com")
-	if got := rec.Body.String(); got != "<h1>back at 14:00 - down</h1>" {
+	if got := rec.Body.String(); got != "<h1>back at 14:00 - down.example.com</h1>" {
 		t.Fatalf("body = %q, want the configured 503 error page", got)
 	}
 	if ct := rec.Header().Get("Content-Type"); ct != "text/html; charset=utf-8" {

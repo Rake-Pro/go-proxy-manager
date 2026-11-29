@@ -182,13 +182,13 @@ func forwardAuthGate(fa auth.ForwardAuth, rm *model.RoleMapping, required []stri
 			// not change what this request carries onward.
 			fa.Strip(r)
 			countDenial(r, "auth-forward")
-			refuse(w, http.StatusUnauthorized, ep, host, "authentication required")
+			refuse(w, r, http.StatusUnauthorized, ep, host, "authentication required")
 			return
 		}
 		role := auth.MapRole(id.Groups, rm)
 		if !roleAllowed(role, required) {
 			countDenial(r, "auth-forward")
-			refuse(w, http.StatusForbidden, ep, host, "forbidden")
+			refuse(w, r, http.StatusForbidden, ep, host, "forbidden")
 			return
 		}
 		next.ServeHTTP(w, r)
@@ -242,7 +242,7 @@ func clientCertGate(spec model.AuthMiddleware, clientIP func(*http.Request) net.
 		}
 		if r.TLS == nil || len(r.TLS.VerifiedChains) == 0 || len(r.TLS.PeerCertificates) == 0 {
 			countDenial(r, "auth-client-cert")
-			refuse(w, http.StatusUnauthorized, ep, host, "authentication required")
+			refuse(w, r, http.StatusUnauthorized, ep, host, "authentication required")
 			return
 		}
 		if len(own) > 0 {
@@ -250,13 +250,13 @@ func clientCertGate(spec model.AuthMiddleware, clientIP func(*http.Request) net.
 				log.Warn().Str("host", host).Str("sni", r.TLS.ServerName).
 					Msg("client-cert: certificate was verified under another host's SNI configuration; refusing")
 				countDenial(r, "auth-client-cert")
-				refuse(w, http.StatusUnauthorized, ep, host, "authentication required")
+				refuse(w, r, http.StatusUnauthorized, ep, host, "authentication required")
 				return
 			}
 		}
 		if revokedNow(r.TLS.VerifiedChains) {
 			countDenial(r, "auth-client-cert")
-			refuse(w, http.StatusUnauthorized, ep, host, "authentication required")
+			refuse(w, r, http.StatusUnauthorized, ep, host, "authentication required")
 			return
 		}
 		if len(roles) == 0 {
@@ -272,7 +272,7 @@ func clientCertGate(spec model.AuthMiddleware, clientIP func(*http.Request) net.
 		}
 		if !ok || !roleAllowed(auth.Role(role), required) {
 			countDenial(r, "auth-client-cert")
-			refuse(w, http.StatusForbidden, ep, host, "forbidden")
+			refuse(w, r, http.StatusForbidden, ep, host, "forbidden")
 			return
 		}
 		next.ServeHTTP(w, r)
@@ -310,8 +310,8 @@ func roleAllowed(role auth.Role, required []string) bool {
 }
 
 func failClosed(host, msg string, ep *compiledErrorPages) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		log.Warn().Str("host", host).Msg(msg)
-		refuse(w, http.StatusServiceUnavailable, ep, host, "authentication not available")
+		refuse(w, r, http.StatusServiceUnavailable, ep, host, "authentication not available")
 	})
 }
