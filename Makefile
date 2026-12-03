@@ -37,8 +37,10 @@ lint:
 vuln:
 	go run golang.org/x/vuln/cmd/govulncheck@v1.7.0 ./...
 
+# Dependencies are vendored: every go.mod change is followed by go mod vendor.
 tidy:
 	go mod tidy
+	go mod vendor
 
 docker:
 	docker build \

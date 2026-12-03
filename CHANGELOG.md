@@ -601,6 +601,11 @@ vulnerability:
 
 ### Changed
 
+- Dependencies are vendored: `vendor/` is committed and the image, CI and
+  local builds compile from it (`-mod=vendor`), so a build needs no module
+  download and uses exactly the reviewed sources. CI fails when `vendor/` is
+  not what `go mod vendor` writes from `go.mod` and `go.sum`. No module
+  version changed.
 - Error pages print the request's host (#191): `{{.Host}}` in a custom error
   page is now the host name the client asked for, as the router matched it
   (lower-case, no port), instead of the ProxyHost object name, which for a

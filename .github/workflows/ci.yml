@@ -33,13 +33,25 @@ jobs:
           cache: true
 
       - name: gofmt
-        run: test -z "$(gofmt -l .)"
+        run: test -z "$(gofmt -l $(git ls-files '*.go' | grep -v '^vendor/'))"
+
+      # vendor/ must be exactly what `go mod vendor` writes from the modules
+      # go.sum names: a hand-edited, missing, extra or git-ignored file fails.
+      - name: vendor matches go.mod and go.sum
+        run: |
+          go mod vendor
+          drift="$(git status --porcelain --ignored -- vendor go.mod go.sum)"
+          if [ -n "$drift" ]; then
+            echo "$drift"
+            echo "vendor/ differs from what 'go mod vendor' produces"
+            exit 1
+          fi
 
       - name: go vet
-        run: go vet ./...
+        run: go vet -mod=vendor ./...
 
       - name: go test
-        run: go test ./...
+        run: go test -mod=vendor ./...
 
   build:
     permissions:

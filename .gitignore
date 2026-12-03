@@ -42,3 +42,7 @@ coverage.txt
 # Local agent working notes (kept out of the public repo on purpose)
 CLAUDE.md
 CLAUDE.local.md
+
+# Vendored modules are committed exactly as `go mod vendor` writes them, so no
+# pattern above may hide a file in there (some modules ship *.db and CLAUDE.md).
+!/vendor/**

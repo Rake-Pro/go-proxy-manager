@@ -9,11 +9,8 @@ ENV CGO_ENABLED=0 \
 
 WORKDIR /src
 
-# Cache module downloads: copy manifests first, then download.
-COPY go.mod go.sum ./
-RUN go mod download
-
-# Copy the rest of the source.
+# Dependencies are vendored (vendor/), so the build needs no network and
+# compiles exactly the sources that were reviewed and committed.
 COPY . .
 
 # Honest version injection via ldflags.
@@ -22,6 +19,7 @@ ARG COMMIT=unknown
 ARG DATE=unknown
 
 RUN go build \
+        -mod=vendor \
         -trimpath \
         -ldflags "-s -w \
             -X github.com/Rake-Pro/go-proxy-manager/internal/version.Version=${VERSION} \
