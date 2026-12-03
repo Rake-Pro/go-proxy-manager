@@ -31,11 +31,16 @@ before merge.
   PR description: reach for one only when the stdlib genuinely cannot do
   the job. Minimizing the dependency and advisory surface is the point of
   this project.
+- **Dependencies are vendored.** `vendor/` is committed and every build
+  (local, CI, image) compiles from it. After any `go.mod` change run
+  `make tidy` (`go mod tidy`, then `go mod vendor`) and commit `vendor/` in
+  the same PR; CI fails when `vendor/` is not exactly what `go mod vendor`
+  writes. Never edit a file under `vendor/` by hand.
 - **Config conventions.** Config is git-backed YAML (`config/<kind>/<name>.yaml`
   plus a single `config/settings.yaml`); secrets are referenced via
   `${ENV:}` / `${FILE:}` placeholders and never committed in plaintext.
   Nothing that should live in git is UI- or DB-only.
-- **gofmt, go vet and staticcheck clean.** Run `gofmt -l .`, `go vet ./...`
+- **gofmt, go vet and staticcheck clean.** Run `gofmt -l cmd internal docs test`, `go vet ./...`
   and `make lint` before pushing; all three are CI gates, alongside
   `make test` and `make vuln`.
 - **Table-driven, hermetic tests.** No real network calls, no real DNS
