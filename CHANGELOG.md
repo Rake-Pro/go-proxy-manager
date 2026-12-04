@@ -750,6 +750,14 @@ vulnerability:
 
 ### Fixed
 
+- Container image: the `gpm` user has fixed IDs again (uid 100, gid 101), set
+  explicitly and before any package is installed, and the image build fails if
+  they differ. They used to be whatever was free: dev builds from 2026-12-03 on
+  ran as 101:102 after a base package started adding a system user of its own,
+  and could no longer read a data directory or secret files owned by 100:101
+  (the process exited at start with `permission denied`). No release shipped
+  with the shifted IDs.
+
 - `CONNECT` is refused with `405` (#192): on the plain HTTP and HTTPS
   listeners (HTTP/1.1 and HTTP/2) a `CONNECT` request is answered before
   routing and before every tier with `405 Method Not Allowed` and an `Allow`
