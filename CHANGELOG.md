@@ -601,6 +601,11 @@ vulnerability:
 
 ### Changed
 
+- Dependencies are vendored: `vendor/` is committed and the image, CI and
+  local builds compile from it (`-mod=vendor`), so a build needs no module
+  download and uses exactly the reviewed sources. CI fails when `vendor/` is
+  not what `go mod vendor` writes from `go.mod` and `go.sum`. No module
+  version changed.
 - Error pages print the request's host (#191): `{{.Host}}` in a custom error
   page is now the host name the client asked for, as the router matched it
   (lower-case, no port), instead of the ProxyHost object name, which for a
@@ -744,6 +749,14 @@ vulnerability:
   a public CA (or blank with a preset picked).
 
 ### Fixed
+
+- Container image: the `gpm` user has fixed IDs again (uid 100, gid 101), set
+  explicitly and before any package is installed, and the image build fails if
+  they differ. They used to be whatever was free: dev builds from 2026-12-03 on
+  ran as 101:102 after a base package started adding a system user of its own,
+  and could no longer read a data directory or secret files owned by 100:101
+  (the process exited at start with `permission denied`). No release shipped
+  with the shifted IDs.
 
 - `CONNECT` is refused with `405` (#192): on the plain HTTP and HTTPS
   listeners (HTTP/1.1 and HTTP/2) a `CONNECT` request is answered before
