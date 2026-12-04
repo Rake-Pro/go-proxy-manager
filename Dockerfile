@@ -36,6 +36,14 @@ RUN go build \
 # fails on a CVE the repos already fixed (libexpat 2.8.3-r0 -> 2.8.4-r0, v1.0.32).
 FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS final
 
+# Non-root user, with fixed IDs and created BEFORE any package is installed.
+# Data directories and secret files on existing installs are owned by 100:101,
+# and a bind mount is matched by number, not by name. Without explicit IDs the
+# user gets the next free ones, so a package that adds a system user of its own
+# during the upgrade below shifts them (a build did exactly that: 101:102, and
+# the process could no longer read its data).
+RUN addgroup -S -g 101 gpm && adduser -S -u 100 -G gpm -H -h /data gpm
+
 # Runtime deps: app shells out to git; certs/tz for TLS and timestamps.
 # apk upgrade first: the base image is digest-pinned and its packages lag
 # security patches published to the 3.24 repos (e.g. openssl CVE-2026-14456
@@ -43,8 +51,8 @@ FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0
 # fails on known HIGH/CRITICAL CVEs in the final image.
 RUN apk upgrade --no-cache && apk add --no-cache git ca-certificates tzdata
 
-# Non-root user.
-RUN addgroup -S gpm && adduser -S -G gpm -H -h /data gpm
+# Fails the build if the IDs ever differ from what existing installs rely on.
+RUN test "$(id -u gpm):$(id -g gpm)" = "100:101"
 
 # Config / git-repo data dir owned by the non-root user.
 RUN mkdir -p /data/config && chown -R gpm:gpm /data
