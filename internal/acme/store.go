@@ -1,7 +1,7 @@
 package acme
 
 import (
-	"crypto/ecdsa"
+	"crypto"
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
@@ -77,16 +77,15 @@ func loadMeta(certDir, name string) (*Meta, error) {
 }
 
 // saveIssued atomically writes the certificate chain, private key, and metadata.
-func saveIssued(certDir, name string, chainPEM []byte, key *ecdsa.PrivateKey, m Meta) error {
+func saveIssued(certDir, name string, chainPEM []byte, key crypto.Signer, m Meta) error {
 	dir := issuedDir(certDir, name)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	keyDER, err := x509.MarshalECPrivateKey(key)
+	keyPEM, err := marshalLeafKey(key)
 	if err != nil {
 		return err
 	}
-	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
 
 	if err := writeFileAtomic(IssuedCertPath(certDir, name), chainPEM, 0o644); err != nil {
 		return err

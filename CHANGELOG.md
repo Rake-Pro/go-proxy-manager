@@ -7,6 +7,15 @@ All notable changes to go-proxy-manager are documented here. The format follows
 
 ### Added
 
+- Selectable ACME leaf key type: `acme.keyType` accepts `ecdsa-p256`,
+  `ecdsa-p384`, `rsa-3072` and `rsa-4096` besides the default (empty, or
+  `ecdsa`, kept as an alias of `ecdsa-p256`); anything else is rejected at
+  config validation with the accepted values listed. RSA keys are stored as
+  `RSA PRIVATE KEY`, ECDSA keys are written as before. A stored certificate
+  whose key does not match the setting is due at the next pass, like a changed
+  domain set, under the usual retry backoff (a hand-placed P-384 or RSA-3072/4096
+  leaf in `acme/issued` with `keyType` empty is therefore re-issued as P-256). The ACME account key stays ECDSA
+  P-256. The certificate editor offers the types in a select.
 - Certificate pinning for `https` upstreams: `upstream.tls.pinnedCertSHA256`
   takes 1 to 4 SHA-256 fingerprints of the upstream's leaf certificate (the
   `openssl x509 -fingerprint -sha256` form or plain hex, stored lower-case), so

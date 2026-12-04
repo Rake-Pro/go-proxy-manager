@@ -364,7 +364,7 @@
     "doc": "reference/config/certificate.md#certificate-acme-directory-url"
   },
   "certificate.acme.keyType": {
-    "text": "The key algorithm for the issued certificate. Only ecdsa (P-256) is issued today; leave blank to use it.",
+    "text": "The key algorithm for the issued certificate: ecdsa-p256 (default, also ecdsa or blank), ecdsa-p384, rsa-3072 or rsa-4096. Changing it re-issues the certificate at the next pass (a new order, which counts against the CA's duplicate-certificate limit).",
     "doc": "reference/config/certificate.md#certificate-acme-key-type"
   },
   "certificate.acme.challenge": {
