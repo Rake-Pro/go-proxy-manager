@@ -7038,10 +7038,21 @@ function caBundleValue(typed, stored) {
   return typed.trim() ? typed.trim() : '';
 }
 
+// The acme.keyType values the server accepts (model.ACMEKeyTypes). The empty
+// value omits the key; ecdsa is the stored alias of ECDSA P-256, offered only
+// when it is already stored.
+const ACME_KEY_TYPES = [
+  { value: '', label: 'ECDSA P-256 (default)' },
+  { value: 'ecdsa', label: 'ECDSA P-256 (stored as ecdsa)' },
+  { value: 'ecdsa-p256', label: 'ECDSA P-256' },
+  { value: 'ecdsa-p384', label: 'ECDSA P-384' },
+  { value: 'rsa-3072', label: 'RSA 3072' },
+  { value: 'rsa-4096', label: 'RSA 4096' },
+];
 // ACME CA presets. UI sugar only: what is stored stays a plain
 // acme.directoryURL. eab is 'required', 'optional' or 'no'; also lists other
 // directories recognised as the same CA but never written by the picker
-// (SSL.com's RSA directory: gpm issues ECDSA keys only).
+// (SSL.com's RSA directory: the picker writes the ECC one).
 const CA_PRESETS = [
   { id: 'letsencrypt', label: "Let's Encrypt", url: 'https://acme-v02.api.letsencrypt.org/directory', eab: 'no',
     line: 'The default: used when no directory URL is set.' },
@@ -7052,7 +7063,7 @@ const CA_PRESETS = [
   { id: 'google', label: 'Google Public CA', url: 'https://dv.acme-v02.api.pki.goog/directory', eab: 'required',
     line: 'Needs an EAB key ID and HMAC key created in your Google Cloud project.' },
   { id: 'sslcom', label: 'SSL.com', url: 'https://acme.ssl.com/sslcom-dv-ecc', also: ['https://acme.ssl.com/sslcom-dv-rsa'], eab: 'optional',
-    line: 'The ECC directory, since gpm issues ECDSA keys. Its directory does not require EAB.' },
+    line: 'The ECC directory, which suits the default ECDSA key types. For an RSA key type set the RSA directory URL (sslcom-dv-rsa) by hand. Its directory does not require EAB.' },
   { id: 'custom', label: 'Custom', url: '', eab: 'optional',
     line: 'Any other ACME directory, for example a private CA: enter its directory URL.' },
 ];
@@ -7332,7 +7343,11 @@ ${panel('authority', `        <div class="card form-section">
             <div class="field-group"><label>Issuance profile</label><input class="field mono" id="ct-profile" data-hint="certificate.acme.profile" data-path="acme.profile" value="${esc(acme.profile || '')}" placeholder="CA default" />
               <div class="hint">A profile name the CA lists in its directory. Blank uses the CA's default.</div>
             </div>
-            <div class="field-group"><label>Key type</label><input class="field mono" id="ct-keytype" data-hint="certificate.acme.keyType" data-path="acme.keyType" value="${esc(acme.keyType || '')}" placeholder="ecdsa" /></div>
+            <div class="field-group"><label>Key type</label>
+              <select class="field" id="ct-keytype" data-hint="certificate.acme.keyType" data-path="acme.keyType">
+                ${ACME_KEY_TYPES.filter((o) => o.value !== 'ecdsa' || acme.keyType === 'ecdsa').concat(ACME_KEY_TYPES.some((o) => o.value === (acme.keyType || '')) ? [] : [{ value: acme.keyType, label: acme.keyType }]).map((o) => `<option value="${esc(o.value)}"${o.value === (acme.keyType || '') ? ' selected' : ''}>${esc(o.label)}</option>`).join('')}
+              </select>
+            </div>
           </div>
           <div class="field-group"><label>CA bundle (private CA)</label><textarea class="field mono" id="ct-cabundle" data-hint="certificate.acme.caBundle" data-path="acme.caBundle" rows="4" spellcheck="false" placeholder="-----BEGIN CERTIFICATE----- or \${FILE:/run/secrets/acme-ca.pem}"></textarea>
             <div class="hint">Only for a CA whose directory is not trusted by the system roots. Paste PEM, or use a <span class="mono">\${FILE:...}</span> or <span class="mono">\${ENV:...}</span> placeholder. Blank trusts the system roots.</div>
@@ -7483,7 +7498,7 @@ ${panel('files', `        <div class="card form-section">
       // A blank URL is Let's Encrypt, so Custom with no URL would not save
       // what the picker says.
       if (!dir && $('#ct-ca').value === 'custom') { showInvalid('Directory URL required', "Enter the CA's directory URL, or pick Let's Encrypt.", $('#ct-dir')); return; }
-      const kt = $('#ct-keytype').value.trim(); if (kt) a.keyType = kt;
+      const kt = $('#ct-keytype').value; if (kt) a.keyType = kt;
       // Both omitted when blank. The profile rule and the bundle's size cap
       // mirror model.ACMESpec; the PEM itself is parsed by the API.
       const prof = $('#ct-profile').value.trim();

@@ -364,7 +364,7 @@ swept into the next unrelated commit.
 renews `Certificate` objects of type `acme`: register/reuse an account key per
 directory URL (per external account when EAB is configured), create the order,
 solve every authorization, finalize the CSR, and write `fullchain.pem` +
-`privkey.pem` atomically. A cert is due when it is unissued, its domain set or `acme.profile` changed,
+`privkey.pem` atomically. A cert is due when it is unissued, its domain set or `acme.profile` changed, its stored leaf key does not match `acme.keyType`,
 or `min(30 days, lifetime / 3)` of its life remains (lifetime is the leaf's
 `notAfter - notBefore`). On any change the manager signals the data plane to reload.
 

@@ -732,10 +732,15 @@ components:
           description: Default Let's Encrypt production.
         keyType:
           type: string
-          description: ecdsa only (default when empty); rsa is not implemented and is rejected.
+          description: Leaf key type. Empty and ecdsa (an alias) both mean ecdsa-p256. Changing it re-issues
+            the certificate at the next pass (a new order, which counts against the CA's duplicate-certificate limit).
           enum:
           - ''
           - ecdsa
+          - ecdsa-p256
+          - ecdsa-p384
+          - rsa-3072
+          - rsa-4096
         challenge:
           type: string
           description: dns-01 (needs dnsProvider; the only way to a wildcard) or http-01 (answered on the plaintext
