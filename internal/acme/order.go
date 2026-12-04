@@ -3,9 +3,11 @@ package acme
 import (
 	"bytes"
 	"context"
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -43,8 +45,9 @@ func requestedAuthz(domains []string, value string, wildcard bool) bool {
 // key authorizations are parked in the manager's token store, which the data
 // plane's plaintext listener serves.
 func (m *Manager) issue(ctx context.Context, client *acme.Client, cert model.Certificate, solver DNSSolver) error {
-	if kt := cert.ACME.KeyType; kt != "" && kt != "ecdsa" {
-		return fmt.Errorf("certificate %q: key type %q not supported (P0c issues ecdsa P-256)", cert.Name, kt)
+	keyType, err := model.CanonicalACMEKeyType(cert.ACME.KeyType)
+	if err != nil {
+		return fmt.Errorf("certificate %q: key type %w", cert.Name, err)
 	}
 	domains := cert.Domains
 	chalType := cert.ACME.EffectiveChallenge()
@@ -141,7 +144,7 @@ func (m *Manager) issue(ctx context.Context, client *acme.Client, cert model.Cer
 		}
 	}
 
-	certKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	certKey, err := generateLeafKey(keyType)
 	if err != nil {
 		return err
 	}
@@ -223,7 +226,7 @@ func encodeChain(chainDER [][]byte) []byte {
 // count as fresh until its expiry window. NotBefore is not checked: with a local
 // clock behind the CA's, every fresh leaf would be refused and renewal would
 // stop, while clients with a correct clock accept the certificate.
-func checkIssuedChain(chainDER [][]byte, chainPEM []byte, key *ecdsa.PrivateKey, domains []string, now time.Time) error {
+func checkIssuedChain(chainDER [][]byte, chainPEM []byte, key crypto.Signer, domains []string, now time.Time) error {
 	if len(chainDER) == 0 {
 		return errors.New("the CA returned an empty chain")
 	}
@@ -231,7 +234,7 @@ func checkIssuedChain(chainDER [][]byte, chainPEM []byte, key *ecdsa.PrivateKey,
 	if err != nil {
 		return fmt.Errorf("parse leaf: %w", err)
 	}
-	if !key.PublicKey.Equal(leaf.PublicKey) {
+	if pub, ok := key.Public().(interface{ Equal(crypto.PublicKey) bool }); !ok || !pub.Equal(leaf.PublicKey) {
 		return errors.New("the leaf is not for the requested key")
 	}
 	for _, d := range domains {
@@ -248,12 +251,79 @@ func checkIssuedChain(chainDER [][]byte, chainPEM []byte, key *ecdsa.PrivateKey,
 	if now.After(leaf.NotAfter) {
 		return fmt.Errorf("the leaf has expired (valid until %s)", leaf.NotAfter.Format(time.RFC3339))
 	}
-	keyDER, err := x509.MarshalECPrivateKey(key)
+	keyPEM, err := marshalLeafKey(key)
 	if err != nil {
 		return err
 	}
-	if _, err := tls.X509KeyPair(chainPEM, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})); err != nil {
+	if _, err := tls.X509KeyPair(chainPEM, keyPEM); err != nil {
 		return fmt.Errorf("load the certificate and key pair: %w", err)
 	}
 	return nil
+}
+
+// generateLeafKey creates the leaf key for a canonical key type (see
+// model.CanonicalACMEKeyType).
+func generateLeafKey(keyType string) (crypto.Signer, error) {
+	switch keyType {
+	case model.KeyTypeECDSAP256, model.KeyTypeECDSAP384:
+		curve := elliptic.P256()
+		if keyType == model.KeyTypeECDSAP384 {
+			curve = elliptic.P384()
+		}
+		k, err := ecdsa.GenerateKey(curve, rand.Reader)
+		if err != nil {
+			return nil, err
+		}
+		return k, nil
+	case model.KeyTypeRSA3072, model.KeyTypeRSA4096:
+		bits := 3072
+		if keyType == model.KeyTypeRSA4096 {
+			bits = 4096
+		}
+		k, err := rsa.GenerateKey(rand.Reader, bits)
+		if err != nil {
+			return nil, err
+		}
+		return k, nil
+	}
+	return nil, fmt.Errorf("unsupported key type %q", keyType)
+}
+
+// marshalLeafKey PEM-encodes a leaf key: ECDSA as SEC1 "EC PRIVATE KEY" (the
+// form gpm has always written), RSA as PKCS#1 "RSA PRIVATE KEY". Both load with
+// tls.X509KeyPair.
+func marshalLeafKey(key crypto.Signer) ([]byte, error) {
+	switch k := key.(type) {
+	case *ecdsa.PrivateKey:
+		der, err := x509.MarshalECPrivateKey(k)
+		if err != nil {
+			return nil, err
+		}
+		return pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: der}), nil
+	case *rsa.PrivateKey:
+		return pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(k)}), nil
+	}
+	return nil, fmt.Errorf("unsupported private key type %T", key)
+}
+
+// leafKeyType returns the canonical key type of a certificate's public key, or
+// "" for an algorithm or size gpm does not issue.
+func leafKeyType(pub crypto.PublicKey) string {
+	switch k := pub.(type) {
+	case *ecdsa.PublicKey:
+		switch k.Curve {
+		case elliptic.P256():
+			return model.KeyTypeECDSAP256
+		case elliptic.P384():
+			return model.KeyTypeECDSAP384
+		}
+	case *rsa.PublicKey:
+		switch k.N.BitLen() {
+		case 3072:
+			return model.KeyTypeRSA3072
+		case 4096:
+			return model.KeyTypeRSA4096
+		}
+	}
+	return ""
 }
