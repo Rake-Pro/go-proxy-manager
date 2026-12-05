@@ -364,7 +364,7 @@
     "doc": "reference/config/certificate.md#certificate-acme-directory-url"
   },
   "certificate.acme.keyType": {
-    "text": "The key algorithm for the issued certificate. Only ecdsa (P-256) is issued today; leave blank to use it.",
+    "text": "The key algorithm for the issued certificate: ecdsa-p256 (default, also ecdsa or blank), ecdsa-p384, rsa-3072 or rsa-4096. Changing it re-issues the certificate at the next pass (a new order, which counts against the CA's duplicate-certificate limit).",
     "doc": "reference/config/certificate.md#certificate-acme-key-type"
   },
   "certificate.acme.challenge": {
@@ -458,6 +458,14 @@
   "clientCA.issue.sans": {
     "text": "Optional comma-separated subject alternative names. An IP becomes an IP SAN, a value containing @ an email SAN, anything else a DNS SAN.",
     "doc": "how-to/mtls-client-certs.md#issuing-client-certificates"
+  },
+  "clientCA.issue.keyType": {
+    "text": "The RSA key size of the client certificate. 2048 is the default because every client handles it; test 3072 or 4096 on your devices first. Client certificates are RSA only.",
+    "doc": "how-to/mtls-client-certs.md#issuing-client-certificates"
+  },
+  "clientCA.renew.keyType": {
+    "text": "Keep current reissues with the same key size. Pick a size to move this identity to it; test larger sizes on your devices first.",
+    "doc": "how-to/mtls-client-certs.md#issuance-records-expiry-warnings-and-renewal"
   },
   "clientCA.renew.password": {
     "text": "The password protecting the renewed .p12 bundle. At least 12 characters.",

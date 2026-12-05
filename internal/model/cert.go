@@ -104,6 +104,33 @@ type EABSpec struct {
 	HMACKey Secret `json:"hmacKey" yaml:"hmacKey"`
 }
 
+// ACME leaf key types, the canonical values of acme.keyType.
+const (
+	KeyTypeECDSAP256 = "ecdsa-p256"
+	KeyTypeECDSAP384 = "ecdsa-p384"
+	KeyTypeRSA3072   = "rsa-3072"
+	KeyTypeRSA4096   = "rsa-4096"
+)
+
+// ACMEKeyTypes lists the values acme.keyType accepts. The empty string and the
+// alias "ecdsa" (both ecdsa-p256) are accepted as well.
+func ACMEKeyTypes() []string {
+	return []string{"ecdsa", KeyTypeECDSAP256, KeyTypeECDSAP384, KeyTypeRSA3072, KeyTypeRSA4096}
+}
+
+// CanonicalACMEKeyType maps an acme.keyType value to its canonical form (empty
+// and "ecdsa" become ecdsa-p256) and rejects anything not in ACMEKeyTypes. It
+// is the single place the accepted set is decided.
+func CanonicalACMEKeyType(kt string) (string, error) {
+	switch kt {
+	case "", "ecdsa", KeyTypeECDSAP256:
+		return KeyTypeECDSAP256, nil
+	case KeyTypeECDSAP384, KeyTypeRSA3072, KeyTypeRSA4096:
+		return kt, nil
+	}
+	return "", fmt.Errorf("%q is not supported (accepted: %s, or empty for the default)", kt, strings.Join(ACMEKeyTypes(), ", "))
+}
+
 // ACMESpec describes how to obtain a certificate from an ACME CA. Challenges are
 // solved either over DNS-01 (via a referenced DNSProvider, the only way to get a
 // wildcard) or HTTP-01 on the data plane's plaintext :80 listener; the directory
@@ -112,7 +139,7 @@ type EABSpec struct {
 type ACMESpec struct {
 	Email        string `json:"email" yaml:"email"`
 	DirectoryURL string `json:"directoryURL,omitempty" yaml:"directoryURL,omitempty"` // default: LE production
-	KeyType      string `json:"keyType,omitempty" yaml:"keyType,omitempty"`           // ecdsa only (default when empty); rsa is not implemented
+	KeyType      string `json:"keyType,omitempty" yaml:"keyType,omitempty"`           // see ACMEKeyTypes; empty and ecdsa mean ecdsa-p256
 	Challenge    string `json:"challenge,omitempty" yaml:"challenge,omitempty"`       // dns-01 | http-01
 	// DNSProvider names a DNSProvider object used to solve dns-01 challenges.
 	DNSProvider string `json:"dnsProvider,omitempty" yaml:"dnsProvider,omitempty"`
@@ -229,11 +256,10 @@ func (c Certificate) Validate() error {
 		if c.ACME.Email == "" {
 			return fmt.Errorf("certificate %q: acme.email: is required", c.Name)
 		}
-		// Only ecdsa is actually issued (see internal/acme/order.go); catching an
-		// unsupported keyType here means a config write fails immediately instead
-		// of only surfacing at the next issue/renew attempt.
-		if kt := c.ACME.KeyType; kt != "" && kt != "ecdsa" {
-			return fmt.Errorf("certificate %q: acme.keyType: %q is not supported (only ecdsa is issued)", c.Name, kt)
+		// Catching an unsupported keyType here means a config write fails
+		// immediately instead of only surfacing at the next issue/renew attempt.
+		if _, err := CanonicalACMEKeyType(c.ACME.KeyType); err != nil {
+			return fmt.Errorf("certificate %q: acme.keyType: %w", c.Name, err)
 		}
 		if ch := c.ACME.Challenge; ch != "" && ch != ChallengeDNS01 && ch != ChallengeHTTP01 {
 			return fmt.Errorf("certificate %q: acme.challenge: must be %s or %s, got %q", c.Name, ChallengeDNS01, ChallengeHTTP01, ch)

@@ -33,8 +33,8 @@ const (
 	// value is a 400 rather than an opaque ASN.1 failure.
 	MaxOrganizationLen = 64
 
-	// caRSABits is 4096, where an issued client certificate gets 2048. The key
-	// type is RSA for the same reason the leaves are (see rsaBits: iOS rejects
+	// caRSABits is 4096, where an issued client certificate gets 2048 by default.
+	// The key type is RSA for the same reason the leaves are (see KeyTypeRSA2048: iOS rejects
 	// ECDSA client certificates, so an ECDSA CA would only be able to sign keys
 	// the fleet cannot use). The size is doubled because a CA generated here is
 	// dated for a decade by default and cannot be rotated without touching every

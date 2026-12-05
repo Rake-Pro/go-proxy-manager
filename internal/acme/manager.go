@@ -2,6 +2,8 @@ package acme
 
 import (
 	"context"
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"net"
@@ -534,15 +536,43 @@ func (m *Manager) dueNow(cert model.Certificate, meta *Meta, now time.Time) bool
 }
 
 // orderChanged reports whether the configured order no longer matches the one
-// the stored certificate came from: another domain set or another profile.
-// Metadata written before profiles existed has none, which equals an unset
-// profile in the config.
+// the stored certificate came from: another domain set, another profile or
+// another key type. Metadata written before profiles existed has none, which
+// equals an unset profile in the config.
 func (m *Manager) orderChanged(cert model.Certificate, meta *Meta) bool {
 	profile := ""
 	if cert.ACME != nil {
 		profile = cert.ACME.Profile
 	}
-	return !sameStringSet(meta.Domains, cert.Domains) || meta.Profile != profile
+	return !sameStringSet(meta.Domains, cert.Domains) || meta.Profile != profile || m.keyTypeChanged(cert)
+}
+
+// keyTypeChanged reports whether the stored leaf's public key differs from the
+// configured acme.keyType (empty and ecdsa mean P-256). A leaf that cannot be
+// read or is of a type gpm does not issue is not a change: re-ordering would
+// not be known to fix it, and the attempt would repeat on every pass.
+func (m *Manager) keyTypeChanged(cert model.Certificate) bool {
+	if cert.ACME == nil {
+		return false
+	}
+	want, err := model.CanonicalACMEKeyType(cert.ACME.KeyType)
+	if err != nil {
+		return false
+	}
+	b, err := os.ReadFile(IssuedCertPath(m.certDir, cert.Name)) //nolint:gosec // G304: certDir/acme/issued/<name>/fullchain.pem; name passed model.ValidateName
+	if err != nil {
+		return false
+	}
+	block, _ := pem.Decode(b)
+	if block == nil {
+		return false
+	}
+	leaf, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return false
+	}
+	have := leafKeyType(leaf.PublicKey)
+	return have != "" && have != want
 }
 
 // renewalTime returns when an issued certificate is due for renewal and which

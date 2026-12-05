@@ -102,15 +102,6 @@ func TestCertificateValidateChallengeMatrix(t *testing.T) {
 			cert:    base([]string{"app.example.com"}, &ACMESpec{Email: email, EAB: &EABSpec{KID: "k"}}),
 			wantErr: "acme.eab.hmacKey: is required",
 		},
-		{
-			name: "keyType ecdsa is accepted",
-			cert: base([]string{"app.example.com"}, &ACMESpec{Email: email, KeyType: "ecdsa"}),
-		},
-		{
-			name:    "keyType rsa is rejected at validate time",
-			cert:    base([]string{"app.example.com"}, &ACMESpec{Email: email, KeyType: "rsa"}),
-			wantErr: "acme.keyType: \"rsa\" is not supported",
-		},
 	}
 
 	for _, tc := range cases {
@@ -347,6 +338,57 @@ func TestDNSProviderValidate(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), tc.wantErr) {
 				t.Errorf("Validate() = %q, want it to contain %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestACMEKeyTypeValidation(t *testing.T) {
+	cases := []struct {
+		keyType   string
+		canonical string // empty: rejected
+	}{
+		{"", KeyTypeECDSAP256},
+		{"ecdsa", KeyTypeECDSAP256},
+		{"ecdsa-p256", KeyTypeECDSAP256},
+		{"ecdsa-p384", KeyTypeECDSAP384},
+		{"rsa-3072", KeyTypeRSA3072},
+		{"rsa-4096", KeyTypeRSA4096},
+		{"rsa", ""},
+		{"rsa-2048", ""},
+		{"ed25519", ""},
+		{"ECDSA", ""},
+		{"Ecdsa-P384", ""},
+		{"RSA-3072", ""},
+		{"ecdsa-p521", ""},
+		{" ecdsa", ""},
+	}
+	for _, tc := range cases {
+		t.Run("keyType="+tc.keyType, func(t *testing.T) {
+			c := Certificate{
+				ObjectMeta: ObjectMeta{Name: "app"},
+				Type:       CertTypeACME,
+				Domains:    []string{"app.example.com"},
+				ACME:       &ACMESpec{Email: "admin@example.com", DNSProvider: "", KeyType: tc.keyType},
+			}
+			err := c.Validate()
+			got, cerr := CanonicalACMEKeyType(tc.keyType)
+			if tc.canonical != "" {
+				if err != nil || cerr != nil || got != tc.canonical {
+					t.Fatalf("Validate() = %v, canonical = %q (%v); want nil, %q", err, got, cerr, tc.canonical)
+				}
+				return
+			}
+			if err == nil || cerr == nil {
+				t.Fatalf("Validate() = %v, canonical err = %v; want both to reject", err, cerr)
+			}
+			for _, v := range ACMEKeyTypes() {
+				if !strings.Contains(err.Error(), v) {
+					t.Errorf("error %q does not list accepted value %q", err, v)
+				}
+			}
+			if !strings.Contains(err.Error(), "acme.keyType") {
+				t.Errorf("error %q does not name acme.keyType", err)
 			}
 		})
 	}
