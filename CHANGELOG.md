@@ -7,6 +7,14 @@ All notable changes to go-proxy-manager are documented here. The format follows
 
 ### Added
 
+- Selectable client certificate key size: issuing a client certificate accepts
+  `keyType` (`rsa-2048`, `rsa-3072` or `rsa-4096`; empty keeps the default
+  `rsa-2048`), and anything else, including ECDSA types, is refused with `400`
+  because client certificates are RSA only. The issuance record stores the key
+  type and the issued-certificates list shows it (records written before this
+  read as `rsa-2048`). Renewing keeps the recorded key type unless the request
+  sends a `keyType`, which moves the identity to that size. The Issue and Renew
+  forms in the UI offer the three sizes. The CA key size is unchanged.
 - Selectable ACME leaf key type: `acme.keyType` accepts `ecdsa-p256`,
   `ecdsa-p384`, `rsa-3072` and `rsa-4096` besides the default (empty, or
   `ecdsa`, kept as an alias of `ecdsa-p256`); anything else is rejected at
