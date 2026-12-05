@@ -53,14 +53,33 @@ const (
 	// the certificate, so a freshly issued bundle is never "not yet valid".
 	backdate = 5 * time.Minute
 
-	// rsaBits is 2048 on purpose. ECDSA client certificates are rejected during
-	// the TLS handshake by the iOS companion app this issuance flow exists for
-	// (the keychain imports them, then never offers them), and RSA-2048 is the
-	// one key type every client in the fleet - iOS, Android, Wear, desktop
-	// browsers - handles. Do not "modernise" this to P-256 without re-testing
-	// iOS end to end.
-	rsaBits = 2048
+	// KeyTypeRSA2048 is the default leaf key. Client certificates are RSA on
+	// purpose: ECDSA client certificates are rejected during the TLS handshake by
+	// the iOS companion app this issuance flow exists for (the keychain imports
+	// them, then never offers them). 2048 is the default because every client in
+	// a mixed fleet - iOS, Android, Wear, desktop browsers - handles it. The
+	// larger sizes are opt-in per issuance and should be tested on the devices
+	// first. Do not "modernise" to ECDSA without re-testing iOS end to end.
+	KeyTypeRSA2048 = "rsa-2048"
+	KeyTypeRSA3072 = "rsa-3072"
+	KeyTypeRSA4096 = "rsa-4096"
 )
+
+// keyTypeBits maps an accepted key type to its RSA modulus size.
+var keyTypeBits = map[string]int{KeyTypeRSA2048: 2048, KeyTypeRSA3072: 3072, KeyTypeRSA4096: 4096}
+
+// CanonicalKeyType maps a requested key type to its canonical form (empty means
+// rsa-2048) and rejects anything else with ErrInvalidRequest.
+func CanonicalKeyType(kt string) (string, error) {
+	if kt == "" {
+		return KeyTypeRSA2048, nil
+	}
+	if _, ok := keyTypeBits[kt]; !ok {
+		return "", fmt.Errorf("%w: keyType %q is not supported (accepted: %s, or empty for the default %s); client certificates are RSA only",
+			ErrInvalidRequest, kt, strings.Join([]string{KeyTypeRSA2048, KeyTypeRSA3072, KeyTypeRSA4096}, ", "), KeyTypeRSA2048)
+	}
+	return kt, nil
+}
 
 // ErrInvalidRequest is the sentinel for a caller mistake (bad common name,
 // missing password, out-of-range validity) as opposed to a server fault.
@@ -73,6 +92,8 @@ type Request struct {
 	ValidityDays int      `json:"validityDays,omitempty"`
 	Password     string   `json:"password"`
 	SANs         []string `json:"sans,omitempty"`
+	// KeyType is "", "rsa-2048", "rsa-3072" or "rsa-4096"; empty means rsa-2048.
+	KeyType string `json:"keyType,omitempty"`
 }
 
 // Result is a minted bundle plus the metadata worth logging. It deliberately
@@ -87,8 +108,10 @@ type Result struct {
 	CommonName string
 	SANs       []string
 	Serial     string
-	NotBefore  time.Time
-	NotAfter   time.Time
+	// KeyType is the normalized key type used (never empty).
+	KeyType   string
+	NotBefore time.Time
+	NotAfter  time.Time
 }
 
 // normalize validates and defaults the request in place.
@@ -115,6 +138,11 @@ func (r *Request) normalize() error {
 	if r.ValidityDays < MinValidityDays || r.ValidityDays > MaxValidityDays {
 		return fmt.Errorf("%w: validityDays must be between %d and %d", ErrInvalidRequest, MinValidityDays, MaxValidityDays)
 	}
+	kt, err := CanonicalKeyType(r.KeyType)
+	if err != nil {
+		return err
+	}
+	r.KeyType = kt
 	if len(r.SANs) > MaxSANs {
 		return fmt.Errorf("%w: at most %d sans may be requested", ErrInvalidRequest, MaxSANs)
 	}
@@ -175,7 +203,7 @@ func Issue(ca model.ClientCA, certDir string, req Request) (*Result, error) {
 	}
 	applySANs(tmpl, req.SANs)
 
-	key, err := rsa.GenerateKey(rand.Reader, rsaBits)
+	key, err := rsa.GenerateKey(rand.Reader, keyTypeBits[req.KeyType])
 	if err != nil {
 		return nil, fmt.Errorf("generate client key: %w", err)
 	}
@@ -206,6 +234,7 @@ func Issue(ca model.ClientCA, certDir string, req Request) (*Result, error) {
 		CommonName: req.CommonName,
 		SANs:       issuedSANs(leaf),
 		Serial:     fmt.Sprintf("%x", leaf.SerialNumber),
+		KeyType:    req.KeyType,
 		NotBefore:  leaf.NotBefore,
 		NotAfter:   leaf.NotAfter,
 	}, nil

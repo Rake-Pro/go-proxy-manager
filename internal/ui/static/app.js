@@ -7049,6 +7049,19 @@ const ACME_KEY_TYPES = [
   { value: 'rsa-3072', label: 'RSA 3072' },
   { value: 'rsa-4096', label: 'RSA 4096' },
 ];
+// The clientcert keyType values the server accepts (clientcert.CanonicalKeyType).
+// Client certificates are RSA only: an iOS client rejects ECDSA ones. A record
+// issued before the field existed has no keyType and is RSA 2048.
+const CLIENT_KEY_TYPES = [
+  { value: 'rsa-2048', label: 'RSA 2048' },
+  { value: 'rsa-3072', label: 'RSA 3072' },
+  { value: 'rsa-4096', label: 'RSA 4096' },
+];
+function clientKeyTypeLabel(v) {
+  const o = CLIENT_KEY_TYPES.find((k) => k.value === (v || 'rsa-2048'));
+  return o ? o.label : String(v);
+}
+
 // ACME CA presets. UI sugar only: what is stored stays a plain
 // acme.directoryURL. eab is 'required', 'optional' or 'no'; also lists other
 // directories recognised as the same CA but never written by the picker
@@ -9817,6 +9830,11 @@ function issueCard() {
       <input class="field mono" id="iss-sans" data-hint="clientCA.issue.sans" placeholder="phone-01.example.com, ops@example.com, 10.1.2.3" />
       <div class="hint">Optional, comma-separated.</div>
     </div>
+    <div class="field-group"><label>Key type</label>
+      <select class="field" id="iss-keytype" data-hint="clientCA.issue.keyType">
+        ${CLIENT_KEY_TYPES.map((o) => `<option value="${esc(o.value)}">${esc(o.label)}${o.value === 'rsa-2048' ? ' (default)' : ''}</option>`).join('')}
+      </select>
+    </div>
     <div class="field-group"><button class="btn primary" id="iss-btn" type="button">Download .p12</button>
       <div class="hint">The private key exists only in the download - gpm records the subject, serial and validity, never the key.</div>
     </div>
@@ -9842,7 +9860,7 @@ function issuedCertsCard(issued) {
     </div>`;
   }
   const rows = issued.map((r) => `<tr${r.supersededBy ? ' class="superseded"' : ''}>
-      <td class="col-name"><span class="trunc" title="${esc(r.commonName)}">${esc(r.commonName)}</span></td>
+      <td class="col-name"><span class="trunc" title="${esc(r.commonName)}">${esc(r.commonName)}</span><div class="hint">${esc(clientKeyTypeLabel(r.keyType))}</div></td>
       <td class="mono col-serial"><span class="trunc" title="${esc(r.serial)}">${esc(r.serial)}</span></td>
       <td class="col-time" data-v="${esc(r.notAfter || '')}">${esc(fmtTime(r.notAfter))}</td>
       <td class="col-status">${issuedStatusChip(r)}</td>
@@ -9856,6 +9874,11 @@ function issuedCertsCard(issued) {
           <input class="field mono ren-pw" data-hint="clientCA.renew.password" type="password" minlength="12" placeholder="at least 12 characters" /></div>
         <div class="field-group"><label>Validity (days)</label>
           <input class="field mono ren-days" data-hint="clientCA.renew.days" type="number" min="1" max="3650" value="365" /></div>
+        <div class="field-group"><label>Key type</label>
+          <select class="field ren-keytype" data-hint="clientCA.renew.keyType">
+            <option value="">Keep current (${esc(clientKeyTypeLabel(r.keyType))})</option>
+            ${CLIENT_KEY_TYPES.map((o) => `<option value="${esc(o.value)}">${esc(o.label)}</option>`).join('')}
+          </select></div>
       </div>
       <div style="display:flex;gap:10px">
         <button class="btn primary ren-go" type="button" data-serial="${esc(r.serial)}" data-cn="${esc(r.commonName)}">Confirm renewal</button>
@@ -9904,7 +9927,7 @@ function wireClientCertRenew(name, hasKey) {
     if (row) row.hidden = true;
   }));
   $$('.ren-go').forEach((b) => {
-    if (!hasKey) { b.disabled = true; return; }
+    if (!hasKey) { b.disabled = true; const sel = $('.ren-keytype', $('#ren-' + CSS.escape(b.dataset.serial))); if (sel) sel.disabled = true; return; }
     b.addEventListener('click', async () => {
       clearEditorError();
       const row = $('#ren-' + CSS.escape(b.dataset.serial));
@@ -9913,6 +9936,9 @@ function wireClientCertRenew(name, hasKey) {
       if (pw.length < P12_MIN_PASSWORD) { showInvalid('Password too short', `Use at least ${P12_MIN_PASSWORD} characters: the legacy PKCS#12 encoder barely stretches it, so a short password is cheap to crack offline once the file leaves gpm.`, $('.ren-pw', row)); return; }
       const days = parseInt($('.ren-days', row).value, 10);
       if (isNaN(days) || days < 1 || days > 3650) { showInvalid('Validity out of range', 'Validity must be between 1 and 3650 days.', $('.ren-days', row)); return; }
+      const renewBody = { password: pw, validityDays: days };
+      const kt = $('.ren-keytype', row).value;
+      if (kt) renewBody.keyType = kt;
       const go = await confirmModal({
         title: `Renew certificate ${b.dataset.cn}?`,
         body: '<p>A new private key and certificate are generated. The download is the only copy: it is never stored and cannot be recovered.</p>'
@@ -9923,7 +9949,7 @@ function wireClientCertRenew(name, hasKey) {
       b.disabled = true;
       try {
         await downloadP12('/api/client-cas/' + encodeURIComponent(name) + '/certificates/'
-          + encodeURIComponent(b.dataset.serial) + '/renew', { password: pw, validityDays: days }, b.dataset.cn);
+          + encodeURIComponent(b.dataset.serial) + '/renew', renewBody, b.dataset.cn);
         toast('Certificate renewed', 'Import the new .p12 on every device using this certificate - the old one is not revoked and still works until it expires.', 'ok');
         await refreshIssuedCerts(name, hasKey);
       } catch (e) { toastErr(e, 'Could not renew the certificate'); b.disabled = false; }
@@ -9952,6 +9978,8 @@ function wireClientCertIssue(name, hasKey) {
     const sans = $('#iss-sans').value.split(',').map((v) => v.trim()).filter(Boolean);
     const body = { commonName: cn, validityDays: days, password: pw };
     if (sans.length) body.sans = sans;
+    const kt = $('#iss-keytype').value;
+    if (kt !== 'rsa-2048') body.keyType = kt;
 
     btn.disabled = true;
     try {

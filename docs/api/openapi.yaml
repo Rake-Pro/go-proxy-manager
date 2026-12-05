@@ -1044,6 +1044,16 @@ components:
             them as IA5String, so an internationalised domain must be supplied punycoded as "xn--...").
             An entry that parses as an IP becomes an IP SAN, one containing "@" an email SAN, anything
             else a DNS SAN.
+        keyType:
+          type: string
+          description: RSA key size of the leaf. Empty or omitted means rsa-2048. Client certificates are
+            RSA only; any other value, including ECDSA types, is rejected with 400. Test larger sizes on
+            the client devices first.
+          enum:
+          - ''
+          - rsa-2048
+          - rsa-3072
+          - rsa-4096
       required:
       - commonName
       - password
@@ -1083,6 +1093,15 @@ components:
           default: 365
           description: Lifetime of the renewed certificate in days. Omit it, or send 0, for the 365-day
             default; any other value must be 1-3650. A negative value is rejected.
+        keyType:
+          type: string
+          description: RSA key size of the renewed leaf. Empty or omitted keeps the key type of the
+            record being renewed; a value switches to it. Same accepted values as issuance.
+          enum:
+          - ''
+          - rsa-2048
+          - rsa-3072
+          - rsa-4096
       required:
       - password
       description: One renewal. The common name and SANs come from the record, not the request.
@@ -1109,6 +1128,11 @@ components:
         issuedAt:
           type: string
           format: date-time
+        keyType:
+          type: string
+          description: Key type of the issued leaf (rsa-2048, rsa-3072 or rsa-4096). Records written
+            before this field existed read as rsa-2048. A value stored by another version is returned
+            unchanged.
         supersededBy:
           type: string
           description: Serial of the renewal that replaced this certificate, if any. Superseding does
@@ -4699,7 +4723,7 @@ paths:
     - $ref: '#/components/parameters/NamePath'
     post:
       summary: Issue a client certificate from this ClientCA
-      description: Mints an RSA-2048 client certificate signed by the CA's configured signing key
+      description: Mints an RSA client certificate (2048 bits unless keyType says otherwise) signed by the CA's configured signing key
         (caKeyFile / caKeyPEM) and returns it as a password-protected PKCS#12 bundle. RSA and the
         legacy PKCS#12 encoder are deliberate - iOS and some Android/Wear releases reject ECDSA client
         certificates and PBES2 bundles. The generated private key is never persisted or logged; it

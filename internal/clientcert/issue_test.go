@@ -23,6 +23,12 @@ func TestRequestNormalize(t *testing.T) {
 		{name: "ascii sans", req: Request{CommonName: "a", Password: ok,
 			SANs: []string{"a.example.com", "ops@example.com", "10.1.2.3", "  "}}, wantDays: DefaultValidityDays},
 
+		{name: "key type rsa-3072", req: Request{CommonName: "a", Password: ok, KeyType: "rsa-3072"}, wantDays: DefaultValidityDays},
+		{name: "key type rsa-4096", req: Request{CommonName: "a", Password: ok, KeyType: "rsa-4096"}, wantDays: DefaultValidityDays},
+		{name: "key type unknown", req: Request{CommonName: "a", Password: ok, KeyType: "rsa-1024"}, wantErr: "client certificates are RSA only"},
+		{name: "key type ecdsa", req: Request{CommonName: "a", Password: ok, KeyType: "ecdsa-p256"}, wantErr: "accepted: rsa-2048, rsa-3072, rsa-4096"},
+		{name: "key type wrong case", req: Request{CommonName: "a", Password: ok, KeyType: "RSA-2048"}, wantErr: "is not supported"},
+
 		{name: "empty common name", req: Request{Password: ok}, wantErr: "commonName is required"},
 		{name: "blank common name", req: Request{CommonName: "   ", Password: ok}, wantErr: "commonName is required"},
 		{name: "empty password", req: Request{CommonName: "a"}, wantErr: "password is required"},
@@ -63,6 +69,13 @@ func TestRequestNormalize(t *testing.T) {
 			}
 			if err != nil {
 				t.Fatalf("expected success, got: %v", err)
+			}
+			wantKT := tc.req.KeyType
+			if wantKT == "" {
+				wantKT = KeyTypeRSA2048
+			}
+			if req.KeyType != wantKT {
+				t.Fatalf("keyType = %q, want %q", req.KeyType, wantKT)
 			}
 			if req.ValidityDays != tc.wantDays {
 				t.Fatalf("validityDays = %d, want %d", req.ValidityDays, tc.wantDays)

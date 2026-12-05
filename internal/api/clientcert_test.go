@@ -6,6 +6,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/json"
@@ -211,6 +212,8 @@ func TestIssueClientCertErrors(t *testing.T) {
 		{"empty password", "/client-cas/signing/issue", `{"commonName":"a","password":""}`, http.StatusBadRequest},
 		{"negative validity", "/client-cas/signing/issue", `{"commonName":"a","password":"a-long-enough-pw","validityDays":-1}`, http.StatusBadRequest},
 		{"validity over the cap", "/client-cas/signing/issue", `{"commonName":"a","password":"a-long-enough-pw","validityDays":3651}`, http.StatusBadRequest},
+		{"unknown key type", "/client-cas/signing/issue", `{"commonName":"a","password":"a-long-enough-pw","keyType":"rsa-1024"}`, http.StatusBadRequest},
+		{"ecdsa key type", "/client-cas/signing/issue", `{"commonName":"a","password":"a-long-enough-pw","keyType":"ecdsa-p256"}`, http.StatusBadRequest},
 		{"malformed body", "/client-cas/signing/issue", `{`, http.StatusBadRequest},
 		// The bundle's only at-rest protection is its password, and the legacy
 		// encoder barely stretches it, so a short one is refused outright.
@@ -275,6 +278,7 @@ type clientCertListPayload struct {
 		Status        string    `json:"status"`
 		DaysRemaining int       `json:"daysRemaining"`
 		SupersededBy  string    `json:"supersededBy"`
+		KeyType       string    `json:"keyType"`
 	} `json:"certificates"`
 }
 
@@ -519,6 +523,100 @@ func TestIssueClientCertPasswordFloorMessage(t *testing.T) {
 	for _, want := range []string{"at least 12 characters", "legacy"} {
 		if !strings.Contains(w.Body.String(), want) {
 			t.Fatalf("password error must mention %q, got %s", want, w.Body.String())
+		}
+	}
+}
+
+// rsaBitsOf decodes a bundle and returns the RSA modulus size of its leaf, after
+// checking the bundled key is the same size.
+func rsaBitsOf(t *testing.T, p12 []byte, pw string) int {
+	t.Helper()
+	key, leaf, _, err := pkcs12.DecodeChain(p12, pw)
+	if err != nil {
+		t.Fatalf("decode p12: %v", err)
+	}
+	pub, ok := leaf.PublicKey.(*rsa.PublicKey)
+	if !ok {
+		t.Fatalf("leaf key is %T, want RSA", leaf.PublicKey)
+	}
+	priv, ok := key.(*rsa.PrivateKey)
+	if !ok || priv.N.BitLen() != pub.N.BitLen() {
+		t.Fatalf("bundle key %T does not match the leaf", key)
+	}
+	return pub.N.BitLen()
+}
+
+// TestIssueAndRenewKeyType covers the default, an explicit size, renewal that
+// keeps the recorded type, and renewal that switches it. One 4096-bit key only.
+func TestIssueAndRenewKeyType(t *testing.T) {
+	h, _ := issueHandler(t)
+	const pw = "a-long-enough-pw"
+
+	w := do(t, h, "POST", "/client-cas/signing/issue", `{"commonName":"phone-01","password":"`+pw+`"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("issue: %d %s", w.Code, w.Body.String())
+	}
+	if got := rsaBitsOf(t, w.Body.Bytes(), pw); got != 2048 {
+		t.Fatalf("default key is %d bits, want 2048", got)
+	}
+	defSerial := w.Header().Get("X-Client-Cert-Serial")
+	if got := listIssued(t, h, "signing").Certificates[0]; got.Serial != defSerial || got.KeyType != "rsa-2048" {
+		t.Fatalf("default record: %+v", got)
+	}
+
+	// Renewal without keyType keeps the recorded type.
+	w = do(t, h, "POST", "/client-cas/signing/certificates/"+defSerial+"/renew", `{"password":"`+pw+`"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("renew: %d %s", w.Code, w.Body.String())
+	}
+	if got := rsaBitsOf(t, w.Body.Bytes(), pw); got != 2048 {
+		t.Fatalf("renewal changed the key size to %d", got)
+	}
+	keptSerial := w.Header().Get("X-Client-Cert-Serial")
+
+	// Explicit size on issuance.
+	w = do(t, h, "POST", "/client-cas/signing/issue", `{"commonName":"phone-02","password":"`+pw+`","keyType":"rsa-3072"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("issue 3072: %d %s", w.Code, w.Body.String())
+	}
+	if got := rsaBitsOf(t, w.Body.Bytes(), pw); got != 3072 {
+		t.Fatalf("key is %d bits, want 3072", got)
+	}
+	serial3072 := w.Header().Get("X-Client-Cert-Serial")
+
+	// A renewal that names an unsupported type is refused and changes nothing.
+	w = do(t, h, "POST", "/client-cas/signing/certificates/"+serial3072+"/renew", `{"password":"`+pw+`","keyType":"ecdsa-p256"}`)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("renew with ECDSA: want 400 got %d", w.Code)
+	}
+	// A renewal without keyType keeps a NON-default recorded type: 2048 is also
+	// the default, so only this case proves the record is consulted.
+	w = do(t, h, "POST", "/client-cas/signing/certificates/"+serial3072+"/renew", `{"password":"`+pw+`"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("renew 3072 without keyType: %d %s", w.Code, w.Body.String())
+	}
+	if got := rsaBitsOf(t, w.Body.Bytes(), pw); got != 3072 {
+		t.Fatalf("renewal without keyType produced %d bits, want the recorded 3072", got)
+	}
+	serial3072 = w.Header().Get("X-Client-Cert-Serial")
+	// A renewal that names a type switches to it.
+	w = do(t, h, "POST", "/client-cas/signing/certificates/"+serial3072+"/renew", `{"password":"`+pw+`","keyType":"rsa-4096"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("renew 4096: %d %s", w.Code, w.Body.String())
+	}
+	if got := rsaBitsOf(t, w.Body.Bytes(), pw); got != 4096 {
+		t.Fatalf("renewed key is %d bits, want 4096", got)
+	}
+	serial4096 := w.Header().Get("X-Client-Cert-Serial")
+
+	types := map[string]string{}
+	for _, c := range listIssued(t, h, "signing").Certificates {
+		types[c.Serial] = c.KeyType
+	}
+	want := map[string]string{defSerial: "rsa-2048", keptSerial: "rsa-2048", serial3072: "rsa-3072", serial4096: "rsa-4096"}
+	for s, kt := range want {
+		if types[s] != kt {
+			t.Fatalf("record %s key type = %q, want %q (all: %v)", s, types[s], kt, types)
 		}
 	}
 }

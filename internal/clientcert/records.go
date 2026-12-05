@@ -50,6 +50,9 @@ type Record struct {
 	NotBefore  time.Time `json:"notBefore"`
 	NotAfter   time.Time `json:"notAfter"`
 	IssuedAt   time.Time `json:"issuedAt"`
+	// KeyType is the leaf key type ("rsa-2048", ...). Records written before the
+	// field existed have none: read it through EffectiveKeyType.
+	KeyType string `json:"keyType,omitempty"`
 
 	// SupersededBy is the serial of the certificate that replaced this one via a
 	// renewal, with the time it happened. Superseding does NOT revoke: the old
@@ -58,6 +61,15 @@ type Record struct {
 	// until someone imports the replacement.
 	SupersededBy string    `json:"supersededBy,omitempty"`
 	SupersededAt time.Time `json:"supersededAt,omitempty"`
+}
+
+// EffectiveKeyType is the record's key type, with a missing value (a record
+// written before the field existed) reading as rsa-2048.
+func (r Record) EffectiveKeyType() string {
+	if r.KeyType == "" {
+		return KeyTypeRSA2048
+	}
+	return r.KeyType
 }
 
 // Status derives the expiry state at time now, given a warning lead time in days.

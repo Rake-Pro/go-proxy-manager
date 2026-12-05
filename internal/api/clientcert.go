@@ -24,6 +24,14 @@ type clientCertItem struct {
 	DaysRemaining int    `json:"daysRemaining"`
 }
 
+// MarshalJSON reports the effective key type, so a record without one reads as
+// rsa-2048 without being rewritten on disk.
+func (i clientCertItem) MarshalJSON() ([]byte, error) {
+	type plain clientCertItem
+	i.KeyType = i.EffectiveKeyType()
+	return json.Marshal(plain(i))
+}
+
 // clientCertList is the GET payload. It is an object rather than the bare array
 // the config-resource lists return, because the caller needs the CA's effective
 // warning window alongside the records to render the banner - and because these
@@ -122,6 +130,8 @@ func (d Deps) handleIssueClientCert(led *clientcert.Ledger) http.HandlerFunc {
 type renewRequest struct {
 	Password     string `json:"password"`
 	ValidityDays int    `json:"validityDays,omitempty"`
+	// KeyType empty keeps the key type of the record being renewed.
+	KeyType string `json:"keyType,omitempty"`
 }
 
 // handleRenewClientCert reissues the certificate named by an existing record:
@@ -173,7 +183,21 @@ func (d Deps) handleRenewClientCert(led *clientcert.Ledger) http.HandlerFunc {
 				rec.Serial, rec.SupersededBy))
 			return
 		}
+		keyType := req.KeyType
+		if keyType == "" {
+			keyType = rec.EffectiveKeyType()
+			// The caller sent no keyType, so an unsupported value can only come
+			// from the record (written by a newer version, or edited by hand):
+			// say so instead of blaming the request.
+			if _, err := clientcert.CanonicalKeyType(keyType); err != nil {
+				writeErr(w, http.StatusBadRequest, fmt.Errorf(
+					"the record of certificate %s has keyType %q, which this version does not support; send keyType in the renew request to choose one",
+					rec.Serial, keyType))
+				return
+			}
+		}
 		d.mintAndStream(w, ca, led, clientcert.Request{
+			KeyType:      keyType,
 			CommonName:   rec.CommonName,
 			SANs:         rec.SANs,
 			Password:     req.Password,
@@ -199,6 +223,7 @@ func (d Deps) mintAndStream(w http.ResponseWriter, ca model.ClientCA, led *clien
 		NotBefore:  res.NotBefore,
 		NotAfter:   res.NotAfter,
 		IssuedAt:   time.Now().UTC(),
+		KeyType:    res.KeyType,
 	}
 	if supersedes != "" {
 		err = led.AppendSuperseding(rec, supersedes)
@@ -220,6 +245,7 @@ func (d Deps) mintAndStream(w http.ResponseWriter, ca model.ClientCA, led *clien
 		Str("clientCA", ca.Name).
 		Str("subject", res.Subject).
 		Str("serial", res.Serial).
+		Str("keyType", res.KeyType).
 		Time("notBefore", res.NotBefore).
 		Time("notAfter", res.NotAfter)
 	if supersedes != "" {

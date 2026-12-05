@@ -517,9 +517,11 @@ generated private key is never written to the config store, the cert store, or a
 log line; it exists only in the response body, so the endpoint creates no config
 revision, no history entry and no lifecycle event, and a lost bundle means
 re-issuing rather than recovering. Issuance is logged with the CA name, subject,
-serial and validity window and nothing else. **The crypto choices are
-compatibility-driven, not modernity-driven**: RSA-2048 because iOS refuses ECDSA
-client certificates during the handshake, and `pkcs12.Legacy` (SHA-1/3DES) because
+serial, key type and validity window and nothing else. **The crypto choices are
+compatibility-driven, not modernity-driven**: RSA because iOS refuses ECDSA
+client certificates during the handshake, 2048 bits by default because every
+client handles it (`keyType` opts a single issuance into `rsa-3072` or
+`rsa-4096`, to be tested on the devices first), and `pkcs12.Legacy` (SHA-1/3DES) because
 modern PBES2 bundles fail to import into the iOS keychain and into several
 Android/Wear OS releases. That trade has a cost worth naming: the legacy encoder
 derives the bundle's integrity MAC with a *single* KDF iteration, so there is
@@ -537,7 +539,7 @@ other POST.
 
 **Issuance records** (`internal/clientcert/records.go`). "Stateless" above is
 about *secrets*: gpm keeps no key, no certificate and no bundle. It does keep a
-record of each issuance (CA, common name, SANs, serial, validity window, issued-at)
+record of each issuance (CA, common name, SANs, serial, key type, validity window, issued-at)
 because an operator who cannot see what a CA issued cannot see what is about to
 expire. The records are **runtime state, not configuration**: they describe what
 gpm did rather than what the operator declared, so they live in the certificate
