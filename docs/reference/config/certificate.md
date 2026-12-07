@@ -22,7 +22,7 @@ Every object also carries the shared keys `displayName`, `labels`, `tags` and `d
 | <span id="certificate-acme-challenge"></span> `challenge` | string | `dns-01` when `dnsProvider` is set (so configs written before this field existed keep their behaviour), `http-01` otherwise | no | `dns-01` or `http-01`. |
 | <span id="certificate-acme-dns-provider"></span> `dnsProvider` | string | none | with `dns-01` | A [DNSProvider](dns-provider.md) name. Rejected with `http-01`. |
 | <span id="certificate-acme-directory-url"></span> `directoryURL` | string | Let's Encrypt production | no | Setting or changing it through the API needs the `admin` scope ([API token scopes](api-token.md#scopes)). |
-| <span id="certificate-acme-key-type"></span> `keyType` | string | `ecdsa` | no | `ecdsa` only (the default when empty). `rsa` is not implemented and is rejected at config validation time. |
+| <span id="certificate-acme-key-type"></span> `keyType` | string | `ecdsa-p256` | no | The leaf key: empty or `ecdsa` or `ecdsa-p256` (ECDSA P-256), `ecdsa-p384`, `rsa-3072` or `rsa-4096`. `ecdsa` stays valid as an alias of `ecdsa-p256`. Anything else, including `rsa`, `rsa-2048`, `ed25519` and other letter case, is rejected at config validation with the accepted values listed. See [Key type](#key-type). |
 | <span id="certificate-acme-eab"></span> `eab` | EABSpec | none | no | External Account Binding, for CAs that require it. Setting or changing it through the API needs the `admin` scope. |
 | <span id="certificate-acme-profile"></span> `profile` | string | none, the CA's default profile | no | The CA's issuance profile for every order of this certificate (for example a short-lived one); the CA lists its profiles in its directory. 1 to 64 characters of letters, digits, `_` or `-`. Empty uses the CA's default. A CA that advertises no profiles, or not this one, fails the order (`acme: certificate authority does not support profiles`, or `does not advertise a profile with name <p>` followed by the profiles it supports). Changing it on an issued certificate makes the certificate due for renewal at the next pass, like changing its domains. |
 | <span id="certificate-acme-ca-bundle"></span> `caBundle` | string | none, system roots | no | Trust anchors for a private CA's ACME directory: inline PEM (one or more `CERTIFICATE` blocks) or a `${FILE:/path}` / `${ENV:NAME}` placeholder. At most 65536 bytes. **Not a secret:** inline PEM is stored and returned by the API as written. A `${FILE:}` bundle must lie under the secret file roots (`/run/secrets` by default, or the directories in `GPM_SECRET_FILE_ROOTS`); a path outside them fails the renewal attempt. When set, every exchange with this certificate's ACME directory (account, order, renewal information) trusts **only** this bundle, not the system roots. A bundle that cannot be resolved or parsed fails the renewal attempt; there is no fallback to system trust. A placeholder is not checked at write time. Setting or changing it through the API needs the `admin` scope. |
@@ -77,9 +77,11 @@ object is the plain `acme.directoryURL` key, so nothing else changes.
   wizard and the editor refuse Custom with a blank **Directory URL**.
 - **EAB follows the URL.** The wizard requires EAB whenever the URL it will
   write is a ZeroSSL or Google Public CA directory, whichever option is picked.
-- **SSL.com uses the ECC directory** because gpm issues ECDSA keys only
-  ([`keyType`](#certificate-acme-key-type)). A stored `https://acme.ssl.com/sslcom-dv-rsa` is
-  shown as SSL.com but never written by the picker.
+- **SSL.com uses the ECC directory.** The CA has separate directories per key
+  family. The picker writes `https://acme.ssl.com/sslcom-dv-ecc`, which suits the
+  ECDSA key types. For an RSA [`keyType`](#certificate-acme-key-type) set
+  `https://acme.ssl.com/sslcom-dv-rsa` by hand. A stored RSA URL is shown as
+  SSL.com and the picker never rewrites it.
 - **A URL that matches a preset selects it**, so opening a certificate does not
   rewrite its `directoryURL`.
 
@@ -195,10 +197,31 @@ Two things answer `409`, and the error message says which:
 [Certificate health](../../operations/certificate-health.md) for the
 operational walkthrough and `GET /api/health` for the fleet-wide summary.
 
+## Key type
+
+How `acme.keyType` picks the leaf key and when a change applies.
+
+- **When to pick which.** `ecdsa-p256` (the default) is the smallest and
+  cheapest. `ecdsa-p384` uses a stronger curve. `rsa-3072` and `rsa-4096` are
+  for clients or CAs that need RSA; RSA handshakes cost more CPU.
+- **Account key.** The ACME account key is separate and stays ECDSA P-256
+  whatever `keyType` is.
+- **On disk.** ECDSA keys are stored as `EC PRIVATE KEY` (SEC1), RSA keys as
+  `RSA PRIVATE KEY` (PKCS#1).
+- **When it takes effect.** Changing `keyType` re-issues the certificate at the
+  next pass, the same way a changed `domains` list does. It is a new order, so
+  it counts against the CA's duplicate-certificate limit. The retry backoff
+  after a failed attempt applies. **Renew now** forces it at once.
+- **Leaves gpm did not issue.** The stored leaf is `acme/issued/<name>/fullchain.pem`.
+  With `keyType` empty, a leaf placed there by hand whose key is P-384,
+  RSA-3072 or RSA-4096 is due and is re-issued as P-256. RSA-2048, P-521 and
+  Ed25519 leaves, and a file that cannot be read, are left alone. Set `keyType`
+  to match to avoid it.
+
 ## Renewal
 
 - **Rule.** An `acme` certificate is renewed when `min(30 days, lifetime / 3)` remains, lifetime being the leaf's `notAfter - notBefore`. A 90-day certificate keeps the 30-day window, a longer one keeps 30 days, and a 6-day certificate renews with 2 days left.
-- **Never issued, or changed.** A certificate that was never issued, whose domain set changed or whose `acme.profile` changed is due at the next pass regardless of the window. For a changed one, `renewReason` is `changed` and `renewAt` is the time of the pass.
+- **Never issued, or changed.** A certificate that was never issued, whose domain set changed, whose `acme.profile` changed or whose stored key does not match `acme.keyType` is due at the next pass regardless of the window. For a changed one, `renewReason` is `changed` and `renewAt` is the time of the pass.
 - **When that pass runs.** Nothing triggers a pass when a certificate is added or changed: it is ordered at the next pass, which is the next regular 12-hour pass, an early wake for another certificate, or a restart. To order at once, use **Renew now** in the admin UI or `POST /api/certificates/{name}/renew`.
 - **Regular pass.** The manager runs a pass at start and then every 12 hours. After each pass it also wakes early when the next issued certificate enters its window, or when a due certificate's retry backoff ends (never sooner than one minute), so a short window is not stepped over.
 - **Retries.**

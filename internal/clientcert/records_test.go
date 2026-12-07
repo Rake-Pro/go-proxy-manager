@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -257,5 +258,38 @@ func TestLedgerGetAndErrors(t *testing.T) {
 	}
 	if err := none.Append(Record{CA: "corp", Serial: "aa01"}); err != ErrNoStore {
 		t.Fatalf("want ErrNoStore, got %v", err)
+	}
+}
+
+// TestRecordKeyType proves the key type round-trips, and that a record written
+// before the field existed reads as rsa-2048 without being rewritten.
+func TestRecordKeyType(t *testing.T) {
+	dir := t.TempDir()
+	l := NewLedger(dir)
+	base := time.Now().UTC().Truncate(time.Second)
+	if err := l.Append(Record{CA: "corp", CommonName: "new", Serial: "aa01", KeyType: KeyTypeRSA3072,
+		IssuedAt: base, NotAfter: base.Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Append(Record{CA: "corp", CommonName: "old", Serial: "bb02",
+		IssuedAt: base.Add(-time.Minute), NotAfter: base.Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "client-certs", "corp.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(string(raw), `"keyType"`); n != 1 {
+		t.Fatalf("keyType should be stored only on the record that has one, found %d", n)
+	}
+	recs, err := NewLedger(dir).List("corp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if recs[0].EffectiveKeyType() != KeyTypeRSA3072 || recs[0].KeyType != KeyTypeRSA3072 {
+		t.Fatalf("stored key type lost: %+v", recs[0])
+	}
+	if recs[1].KeyType != "" || recs[1].EffectiveKeyType() != KeyTypeRSA2048 {
+		t.Fatalf("record without a key type must read as rsa-2048: %+v", recs[1])
 	}
 }

@@ -85,20 +85,34 @@ a certificate that is not a CA, is **refused at config validation** (for an inli
 `caKeyPEM`; a `caKeyFile` is checked the first time it is used, since only the
 running server knows the cert store path).
 
-Issuance mints an **RSA-2048** key and a certificate with `ExtKeyUsage: clientAuth`,
+Issuance mints an **RSA** key (2048 bits unless `keyType` says otherwise) and a certificate with `ExtKeyUsage: clientAuth`,
 `KeyUsage: digitalSignature`, `CA:false`, a 128-bit `crypto/rand` serial and a small
 backdate for clock skew, then returns it as a **password-protected PKCS#12**
 (`.p12`) download. RSA rather than ECDSA is deliberate: iOS rejects ECDSA client
 certificates during the handshake, and RSA-2048 is the one key type the whole client
-fleet handles. The bundle uses the **legacy** PKCS#12 encoder (SHA-1/3DES) rather
+fleet handles, which is why it stays the default.
+
+Larger sizes are opt-in per issuance: test them on every device type before moving a
+fleet to them. The bundle uses the **legacy** PKCS#12 encoder (SHA-1/3DES) rather
 than modern PBES2 for the same reason: PBES2 bundles fail to import into the iOS
 keychain and into several Android/Wear OS releases.
 
 Request body: `commonName` (required, at most 64 characters), `password` (required,
 **at least 12 characters**, it encrypts the bundle), `validityDays` (optional,
-omit or `0` for the default `365`, otherwise 1-3650), and `sans` (optional list, at
+omit or `0` for the default `365`, otherwise 1-3650), `sans` (optional list, at
 most 32; an entry that parses as an IP becomes an IP SAN, one containing `@` an
-email SAN, anything else a DNS SAN).
+email SAN, anything else a DNS SAN), and `keyType` (optional, see below).
+
+| `keyType` | Meaning |
+|-----------|---------|
+| empty or omitted | The default, `rsa-2048`. |
+| `rsa-2048` | RSA 2048-bit key. |
+| `rsa-3072` | RSA 3072-bit key. |
+| `rsa-4096` | RSA 4096-bit key. Generation takes noticeably longer. |
+
+Any other value, including every ECDSA type, is refused with `400` and a message
+listing the accepted values: client certificates are RSA only. The CA key size
+is not affected by this option.
 
 SANs must be **printable ASCII**: a certificate stores them as `IA5String`, so an
 internationalised domain has to be supplied already punycoded (`xn--...`). A
@@ -129,7 +143,8 @@ leader.
 Every issuance is remembered: `GET /api/client-cas/{name}/certificates` lists what
 this CA has issued, newest first, and the ClientCA page in the UI shows the same
 list. A record carries the CA name, common name, SANs, serial, `notBefore`,
-`notAfter` and `issuedAt`, and **never** key material, the bundle, or its
+`notAfter`, `issuedAt` and `keyType` (a record written before `keyType` existed
+has none and reads as `rsa-2048`), and **never** key material, the bundle, or its
 password. gpm keeps no copy of the issued certificate either; the download was the
 only one.
 
@@ -158,9 +173,19 @@ new `.p12` there; plan the re-import before the expiry date, not after it.
 button, behind an explicit confirmation) reissues the identity already on record
 (the **same** common name and SANs, which are deliberately not accepted from the
 request) with a **new private key and a new serial**, and returns a new PKCS#12
-bundle exactly like issuance. Body: `password` (required) and optional
-`validityDays` (same bounds and default as issuance). The old record is marked
-`supersededBy` the new serial and stays listed.
+bundle exactly like issuance. The old record is marked `supersededBy` the new
+serial and stays listed.
+
+Body: `password` (required), optional `validityDays` (same bounds and default as
+issuance) and optional `keyType` (same values as issuance). An empty or omitted
+`keyType` keeps the key type on record; send a value to move the identity to a
+different size.
+
+The key type on record is only as good as the record. A record written before the
+field existed, or one that passed through an older gpm version (see
+[Upgrading](../operations/upgrading.md)), has none and renews as `rsa-2048`. A
+record whose value this version does not know is refused with `400` until the
+request names a `keyType`.
 
 Renewing an **already superseded** record is refused with `409`, naming the
 certificate that replaced it. A second renewal of the same record would mint a
