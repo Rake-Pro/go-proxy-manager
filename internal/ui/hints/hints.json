@@ -963,8 +963,12 @@
     "text": "Grants every endpoint, including token management, settings writes, restore, whole-config revert and the pprof endpoints.",
     "doc": "reference/config/api-token.md#api-token-scopes"
   },
+  "apiToken.scopes.allRead": {
+    "text": "Grants every read (*:read): each subject, plus the access log, analytics, health, the history list and the whole-config read, which no per-subject scope reaches. The whole-config read lists API tokens (names and scopes, never secrets); managing them still needs Full admin.",
+    "doc": "reference/config/api-token.md#api-token-scopes"
+  },
   "apiToken.scopes": {
-    "text": "What this token may reach, per subject. Write implies read on the same subject.",
+    "text": "What this token may reach, per subject. Write implies read on the same subject. Ticking every read box is not All reads.",
     "doc": "reference/config/api-token.md#api-token-scopes"
   },
   "settings.appName": {
@@ -1074,6 +1078,10 @@
   "settings.adminEdge.accessLists": {
     "text": "Access lists in front of the panel, as on a proxy host: who may reach it at all. The panel's own sign-in sits behind them.",
     "doc": "reference/config/settings/admin-edge.md#settings-admin-edge-access-lists"
+  },
+  "settings.adminEdge.accessListsMode": {
+    "text": "How the access lists in front of the panel combine, as on a proxy host. All (default): every list must allow. Any: one allowing list is enough. Any takes allow-lists only: a list with defaultAction allow or a countryDeny geo rule is refused.",
+    "doc": "reference/config/settings/admin-edge.md#settings-admin-edge-access-lists-mode"
   },
   "settings.adminEdge.middlewares": {
     "text": "Middlewares in front of the panel, in order, as on a proxy host. A sign-in middleware gates the panel a second time.",

@@ -10372,6 +10372,10 @@ async function viewTokens(c) {
           <div class="tl-text"><div class="nm">Full admin</div><div class="ds">Every endpoint, including token management, restore and whole-config revert</div></div>
           ${switchHtml('tok-admin', false, 'Full admin', 'apiToken.scopes.admin')}
         </div>
+        <div class="toggle-line" style="padding-top:4px">
+          <div class="tl-text"><div class="nm">All reads</div><div class="ds">Every read: each subject below plus the access log, analytics, health, the history list and the whole-config read, which lists API tokens without their secrets (<span class="mono">*:read</span>)</div></div>
+          ${switchHtml('tok-allread', false, 'All reads', 'apiToken.scopes.allRead')}
+        </div>
         <div class="table-wrap scope-table-wrap" id="tok-scopes" data-hint="apiToken.scopes" style="margin-top:8px">
           <table class="scope-table">
             <thead>
@@ -10393,7 +10397,7 @@ async function viewTokens(c) {
             </tbody>
           </table>
         </div>
-        <div class="hint" style="margin-top:8px">Write implies read - checking write ticks and locks read. <span class="mono">api-tokens</span>, <em>writing</em> <span class="mono">settings</span>, restore, whole-config revert and the pprof endpoints need Full admin.</div>
+        <div class="hint" style="margin-top:8px">Write implies read - checking write ticks and locks read. The access log, analytics, health, the history list and the whole-config read have no row: they need All reads, and ticking every read box does not grant them. <span class="mono">api-tokens</span>, <em>writing</em> <span class="mono">settings</span>, restore, whole-config revert and the pprof endpoints need Full admin.</div>
       </div>
       <div class="hint" id="tok-edit-note" hidden>Saving keeps the token's secret: only its scopes and expiry change. Rotate it from the list to mint a new secret.</div>
       <div style="display:flex;gap:10px;margin-top:12px">
@@ -10415,7 +10419,7 @@ async function viewTokens(c) {
   const tokForm = $('#tok-form'), tokAdd = $('#tok-add');
   // One form, two modes. editing holds the stored token while its scopes or
   // expiry are being changed; null means the form adds a new one. editingExtra
-  // keeps the scopes the grid has no row for (a wildcard like "*:read") so an
+  // keeps the scopes the form has no control for (a wildcard like "*:write") so an
   // edit never silently narrows the token; editingExpiry is the stored expiry
   // as loaded, re-sent verbatim unless the date input was changed.
   let editing = null, editingExtra = [], editingExpiry = '';
@@ -10487,17 +10491,52 @@ async function viewTokens(c) {
       });
     });
   };
-  adminSw.addEventListener('switchchange', syncAdmin);
-  syncAdmin();
+  // All reads is the "*:read" wildcard. No set of per-subject reads adds up to
+  // it (model.ScopeSatisfied), and it is the only scope besides admin that
+  // reaches the access log, analytics, health, history and the whole-config
+  // read, so it gets its own switch. While on, the read column is ticked and
+  // locked: the wildcard already covers every row an API token can read.
+  // Each locked box remembers what it held (data-pre-lock), so switching All
+  // reads off puts the column back instead of leaving every read ticked.
+  const allReadSw = $('#tok-allread');
+  const syncAllRead = () => {
+    const admin = isOn('tok-admin');
+    gateControl(allReadSw, !admin, 'Full admin already covers every scope.');
+    const lock = !admin && isOn('tok-allread');
+    $('#tok-read-all').disabled = admin || lock;
+    scopeGrid.querySelectorAll('.tok-read').forEach((box) => {
+      const locked = 'preLock' in box.dataset;
+      if (lock) {
+        // An admin-only box is already disabled and stays as it is.
+        if (!locked && box.disabled) return;
+        if (!locked) box.dataset.preLock = box.checked ? '1' : '';
+        box.checked = true;
+        box.disabled = true;
+        box.title = 'All reads already covers this.';
+      } else if (locked) {
+        const w = scopeGrid.querySelector(`.tok-write[data-p="${box.dataset.p}"]`);
+        box.checked = box.dataset.preLock === '1' || !!(w && w.checked);
+        delete box.dataset.preLock;
+        box.removeAttribute('title');
+        box.disabled = admin;
+      }
+    });
+  };
+  // syncAdmin re-enables the whole grid, so the lock is re-applied after it.
+  const syncScopes = () => { syncAdmin(); syncAllRead(); };
+  adminSw.addEventListener('switchchange', syncScopes);
+  allReadSw.addEventListener('switchchange', syncAllRead);
+  syncScopes();
 
   function collectScopes() {
     if (isOn('tok-admin')) return ['admin'];
-    const out = [];
+    const allRead = isOn('tok-allread');
+    const out = allRead ? ['*:read'] : [];
     $$('#tok-scopes .tok-write').forEach((i) => { if (i.checked) out.push(i.dataset.p + ':write'); });
     $$('#tok-scopes .tok-read').forEach((i) => {
       // write already implies read; don't send a redundant pair.
       const w = scopeGrid.querySelector(`.tok-write[data-p="${i.dataset.p}"]`);
-      if (i.checked && !(w && w.checked)) out.push(i.dataset.p + ':read');
+      if (!allRead && i.checked && !(w && w.checked)) out.push(i.dataset.p + ':read');
     });
     return out;
   }
@@ -10511,16 +10550,25 @@ async function viewTokens(c) {
     const scopes = t ? arr(t.scopes) : [];
     // Any "admin" entry is full admin, whatever else rides beside it.
     $('#tok-admin').setAttribute('aria-checked', scopes.includes('admin') ? 'true' : 'false');
+    $('#tok-allread').setAttribute('aria-checked', scopes.includes('*:read') ? 'true' : 'false');
     syncAdmin();
     const known = new Set($$('#tok-scopes .tok-read').map((i) => i.dataset.p));
+    // "*:read" is the All reads switch, so it is not carried as an extra: left
+    // there, switching All reads off would save it straight back.
     editingExtra = scopes.filter((sc) => {
       const m = /^([^:]+):(read|write)$/.exec(sc);
-      return sc !== 'admin' && !(m && known.has(m[1]));
+      return sc !== 'admin' && sc !== '*:read' && !(m && known.has(m[1]));
     });
     scopeGrid.querySelectorAll('.tok-read, .tok-write').forEach((box) => {
       const verb = box.classList.contains('tok-write') ? 'write' : 'read';
+      // A lock left by the previous form state must not restore over this fill.
+      if ('preLock' in box.dataset) { delete box.dataset.preLock; box.removeAttribute('title'); }
       box.checked = scopes.includes(box.dataset.p + ':' + verb) || (verb === 'read' && scopes.includes(box.dataset.p + ':write'));
     });
+    // Only the lock, not syncAdmin again: that would untick a stored admin-only
+    // scope (settings:write, api-tokens) the fill just loaded, and the save
+    // would drop it.
+    syncAllRead();
   }
 
   $$('.tok-edit').forEach((b) => {
@@ -11405,7 +11453,7 @@ async function viewSettings(c, tab) {
         <p class="section-label">Admin front door</p>
         <div class="toggle-line"><div class="tl-text"><div class="nm">Serve the panel at the edge</div><div class="ds">${aeHost ? `on <span class="mono">${esc(aeHost)}</span>` : 'set the public URL above first'}</div></div>${switchHtml('set-ae-on', !!ae.enabled, 'Serve the panel at the edge', 'settings.adminEdge.enabled')}</div>
         <div id="set-ae-body" style="margin-top:12px">
-          <div class="field-group"><label>Access lists</label><div class="chip-input" id="set-ae-al" data-hint="settings.adminEdge.accessLists" data-path="adminEdge.accessLists"></div><div class="hint">Who may reach the panel at all. A LAN/VPN list is the usual choice; the panel's own sign-in sits behind it.</div></div>
+          <div class="field-group"><label>Access lists</label><div class="chip-input" id="set-ae-al" data-hint="settings.adminEdge.accessLists" data-path="adminEdge.accessLists"></div>${alModeHtml('id="set-ae-alm"', ae.accessListsMode, 'settings.adminEdge.accessListsMode')}<div class="hint">Who may reach the panel at all. A LAN/VPN list is the usual choice; the panel's own sign-in sits behind it.</div></div>
           <div class="field-group"><label>Middlewares</label><div class="chip-input" id="set-ae-mw" data-hint="settings.adminEdge.middlewares" data-path="adminEdge.middlewares"></div><div class="hint">Optional, in order. An mTLS or rate-limit middleware is sensible; a sign-in middleware gates the panel a second time.</div></div>
           <div class="toggle-line"><div class="tl-text"><div class="nm">Force SSL</div><div class="ds">Redirect plain HTTP to HTTPS</div></div>${switchHtml('set-ae-forcessl', !!aeTLS.forceSSL, 'Force SSL', 'settings.adminEdge.tls.forceSSL')}</div>
           <div class="toggle-line"><div class="tl-text"><div class="nm">HSTS</div><div class="ds">Strict-Transport-Security, one year, subdomains included</div></div>${switchHtml('set-ae-hsts', !!(aeTLS.hsts && aeTLS.hsts.enabled), 'HSTS', 'settings.adminEdge.tls.hsts.enabled')}</div>
@@ -11579,6 +11627,7 @@ async function viewSettings(c, tab) {
 
   const aeAlCtl = makeChipInput($('#set-ae-al'), arr(ae.accessLists), 'add access list...');
   const aeMwCtl = makeChipInput($('#set-ae-mw'), arr(ae.middlewares), 'add middleware...');
+  wireAlMode($('#set-ae-alm').parentNode);
   // The edge needs a hostname to serve on; without a public URL the switch is
   // greyed with the reason, and the chain fields follow the switch.
   const refreshAdminEdge = () => {
@@ -11754,6 +11803,8 @@ async function viewSettings(c, tab) {
     if (isOn('set-ae-on')) adminEdge.enabled = true;
     const aeAls = aeAlCtl.get(), aeMws = aeMwCtl.get();
     if (aeAls.length) adminEdge.accessLists = aeAls;
+    const aeAlMode = alModeValue($('#set-ae-alm'), ae.accessListsMode);
+    if (aeAlMode) adminEdge.accessListsMode = aeAlMode;
     if (aeMws.length) adminEdge.middlewares = aeMws;
     const aeTls = Object.assign({}, ae.tls, { forceSSL: isOn('set-ae-forcessl') });
     if (isOn('set-ae-hsts')) aeTls.hsts = Object.assign({ maxAge: 31536000, includeSubdomains: true }, ae.tls && ae.tls.hsts, { enabled: true });

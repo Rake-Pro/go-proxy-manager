@@ -2626,6 +2626,13 @@ components:
           type: array
           items:
             type: string
+        accessListsMode:
+          type: string
+          enum: [all, any]
+          description: >-
+            How accessLists combine, as on a proxy host: all (default, every
+            list must allow) or any (one allowing list is enough; needs at
+            least one list, allow-lists only).
         dns:
           $ref: '#/components/schemas/DNSSyncPolicy'
         robotsNoIndex:

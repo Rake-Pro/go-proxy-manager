@@ -43,6 +43,7 @@ lockout, and gpm logs a warning at startup naming `settings.adminEdge` and
 | <span id="settings-admin-edge-tls"></span> `adminEdge.tls` | TLSSettings | Applied exactly as on a proxy host: `forceSSL`, `hsts`, `minTLSVersion`, `clientAuth`. `certificateRef` is optional and informational, since the handshake picks a certificate by domain. |
 | <span id="settings-admin-edge-middlewares"></span> `adminEdge.middlewares` | []string | The middleware chain in front of the panel, in order, with proxy-host semantics. The panel has its own login; a sign-in middleware here gates it a second time. |
 | <span id="settings-admin-edge-access-lists"></span> `adminEdge.accessLists` | []string | Access lists in front of the panel. A LAN/VPN list is the usual choice. |
+| <span id="settings-admin-edge-access-lists-mode"></span> `adminEdge.accessListsMode` | string | How `accessLists` combine, exactly as [`accessListsMode`](../proxy-host.md#proxy-host-access-lists-mode) on a proxy host: `all` (default, every list must allow) or `any` (one allowing list is enough). `any` needs at least one list and takes allow-lists only. |
 | <span id="settings-admin-edge-dns"></span> `adminEdge.dns` | DNSSyncPolicy | [DNS sync](dns-sync.md) policy for the panel's hostname (`lanDirect`, `publicCname`), as on a proxy host. |
 | <span id="settings-admin-edge-robots-no-index"></span> `adminEdge.robotsNoIndex` | bool | Send `X-Robots-Tag: noindex, nofollow` on the panel. |
 
@@ -51,7 +52,8 @@ lockout, and gpm logs a warning at startup naming `settings.adminEdge` and
 externalBaseURL: https://gpm.example.com
 adminEdge:
   enabled: true
-  accessLists: [admin-lan-only]
+  accessLists: [admin-lan, admin-vpn]
+  accessListsMode: any
   tls:
     forceSSL: true
     hsts: {enabled: true, maxAge: 31536000, includeSubdomains: true}

@@ -102,3 +102,53 @@ func TestMaintenanceExemptDomains(t *testing.T) {
 		t.Fatalf("exempt without the edge = %v", got)
 	}
 }
+
+func TestAdminEdgeAccessListsMode(t *testing.T) {
+	base := "https://gpm.example.com"
+	a := AdminEdgeSettings{Enabled: true, AccessLists: []string{"lan", "office"}, AccessListsMode: AccessListsModeAny}
+	if h := a.Host("gpm.example.com", Upstream{Scheme: "http", Host: "127.0.0.1", Port: 8081}); h.AccessListsMode != AccessListsModeAny {
+		t.Fatalf("compiled host accessListsMode = %q, want any", h.AccessListsMode)
+	}
+	if h := (AdminEdgeSettings{Enabled: true, AccessLists: []string{"lan"}}).Host("gpm.example.com", Upstream{}); h.AccessListsMode != "" {
+		t.Fatalf("omitted mode must stay empty, got %q", h.AccessListsMode)
+	}
+
+	for _, tc := range []struct {
+		name string
+		edge AdminEdgeSettings
+		want string // substring of the error; empty means valid
+	}{
+		{"any with lists", a, ""},
+		{"all", AdminEdgeSettings{Enabled: true, AccessLists: []string{"lan"}, AccessListsMode: AccessListsModeAll}, ""},
+		{"any without lists", AdminEdgeSettings{Enabled: true, AccessListsMode: AccessListsModeAny}, "needs at least one entry"},
+		{"unknown mode", AdminEdgeSettings{Enabled: true, AccessLists: []string{"lan"}, AccessListsMode: "either"}, "must be all|any"},
+	} {
+		s := Settings{ExternalBaseURL: base, AdminAuth: AdminAuthSettings{LocalLoginEnabled: true}, AdminEdge: tc.edge}
+		err := s.Validate()
+		if tc.want == "" && err != nil {
+			t.Errorf("%s: unexpected error %v", tc.name, err)
+		}
+		if tc.want != "" && (err == nil || !strings.Contains(err.Error(), "adminEdge") || !strings.Contains(err.Error(), tc.want)) {
+			t.Errorf("%s: want adminEdge error containing %q, got %v", tc.name, tc.want, err)
+		}
+	}
+
+	// any takes allow-lists only; all takes either kind.
+	cfg := Config{AccessLists: []AccessList{
+		{ObjectMeta: ObjectMeta{Name: "lan"}, DefaultAction: ActionDeny},
+		{ObjectMeta: ObjectMeta{Name: "office"}, DefaultAction: ActionDeny},
+		{ObjectMeta: ObjectMeta{Name: "blocklist"}, DefaultAction: ActionAllow},
+	}}
+	if err := a.ValidateRefs(cfg, base); err != nil {
+		t.Fatalf("two allow-lists under any must resolve: %v", err)
+	}
+	bad := a
+	bad.AccessLists = []string{"lan", "blocklist"}
+	if err := bad.ValidateRefs(cfg, base); err == nil || !strings.Contains(err.Error(), "blocklist") || !strings.Contains(err.Error(), "defaultAction: allow") {
+		t.Fatalf("a defaultAction: allow list under any must be refused, got %v", err)
+	}
+	bad.AccessListsMode = ""
+	if err := bad.ValidateRefs(cfg, base); err != nil {
+		t.Fatalf("the same lists under all must resolve: %v", err)
+	}
+}

@@ -63,3 +63,37 @@ func TestStaticBundleScopeTableGrouping(t *testing.T) {
 		}
 	}
 }
+
+// TestStaticBundleTokenFormAllReads checks that the token form can produce the
+// "*:read" wildcard. No set of per-subject reads satisfies a "*:read"
+// requirement (model.ScopeSatisfied), and the access log, analytics, health,
+// history and whole-config routes require exactly that, so without a control
+// for it a token made in the UI could reach them only as Full admin. Text
+// assertions, like the other static-bundle tests here: the switch exists, it
+// is what collectScopes sends, a stored "*:read" loads into it, and it is not
+// also carried as a hidden extra (which would save it back after the switch
+// is turned off). The last two pin the lock: it remembers what each read box
+// held, and loading a token re-applies only the lock, never syncAdmin, which
+// would untick a stored admin-only scope and let the save drop it.
+func TestStaticBundleTokenFormAllReads(t *testing.T) {
+	b, err := staticFS.ReadFile("static/app.js")
+	if err != nil {
+		t.Fatalf("read app.js: %v", err)
+	}
+	js := string(b)
+
+	for _, want := range []string{
+		"switchHtml('tok-allread', false, 'All reads', 'apiToken.scopes.allRead')",
+		"const out = allRead ? ['*:read'] : [];",
+		"if (!allRead && i.checked && !(w && w.checked)) out.push(i.dataset.p + ':read');",
+		"$('#tok-allread').setAttribute('aria-checked', scopes.includes('*:read') ? 'true' : 'false');",
+		"return sc !== 'admin' && sc !== '*:read' && !(m && known.has(m[1]));",
+		"allReadSw.addEventListener('switchchange', syncAllRead);",
+		"if (!locked) box.dataset.preLock = box.checked ? '1' : '';",
+		"    syncAllRead();\n  }\n",
+	} {
+		if !strings.Contains(js, want) {
+			t.Errorf("app.js missing All reads marker %q", want)
+		}
+	}
+}

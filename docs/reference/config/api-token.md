@@ -35,8 +35,13 @@ A scope is `<subject>:read`, `<subject>:write`, `*:read`, `*:write`, or `admin`.
 
 - **write implies read** on the same subject; read never implies write.
 - `*` matches any subject, but a concrete subject never satisfies a `*`
-  requirement: a whole-config read (`/api/config`, `/api/history`, `/api/logs`,
-  `/api/upstream-health`) genuinely needs `*:read`.
+  requirement: a whole-config read (`/api/config`, `/api/config/summary`,
+  `/api/history`, `/api/logs`, `/api/analytics`, `/api/health`,
+  `/api/upstream-health`) genuinely needs `*:read`. In the admin UI that is the
+  **All reads** switch on the token form; ticking every read box in the scope
+  table does not grant it. `*:read` also satisfies `api-tokens:read`, so
+  `/api/config` lists the API tokens (names, scopes, expiry; never a secret or
+  digest) to such a token, while `/api/api-tokens` itself stays `admin`-only.
 - `admin` satisfies everything, and is the **only** scope that reaches:
   - `/api/api-tokens` (a token that could mint tokens could widen itself),
   - **`PUT /api/settings`** (see below),
