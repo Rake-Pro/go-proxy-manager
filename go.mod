@@ -3,15 +3,15 @@ module github.com/Rake-Pro/go-proxy-manager
 go 1.27.4
 
 require (
-	github.com/coreos/go-oidc/v3 v3.21.0
+	github.com/coreos/go-oidc/v3 v3.22.0
 	github.com/go-jose/go-jose/v4 v4.1.9
 	github.com/oschwald/maxminddb-golang/v2 v2.9.1
 	github.com/rs/zerolog v1.35.1
 	go.yaml.in/yaml/v3 v3.0.6
-	golang.org/x/crypto v0.59.0
+	golang.org/x/crypto v0.60.0
 	golang.org/x/oauth2 v0.38.0
-	modernc.org/sqlite v1.63.0
-	software.sslmate.com/src/go-pkcs12 v0.7.4
+	modernc.org/sqlite v1.64.0
+	software.sslmate.com/src/go-pkcs12 v0.8.0
 )
 
 require (

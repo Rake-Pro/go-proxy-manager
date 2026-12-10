@@ -40,6 +40,10 @@ type AdminEdgeSettings struct {
 	// its own login; a sign-in middleware here gates it a second time.
 	Middlewares []string `json:"middlewares,omitempty" yaml:"middlewares,omitempty"`
 	AccessLists []string `json:"accessLists,omitempty" yaml:"accessLists,omitempty"`
+	// AccessListsMode composes AccessLists: "all" (default, every list must
+	// allow) or "any" (one allowing list is enough), exactly as
+	// ProxyHost.AccessListsMode.
+	AccessListsMode string `json:"accessListsMode,omitempty" yaml:"accessListsMode,omitempty"`
 
 	// DNS is the DNS sync policy for the panel's hostname, as on a proxy host.
 	DNS *DNSSyncPolicy `json:"dns,omitempty" yaml:"dns,omitempty"`
@@ -74,6 +78,9 @@ func (a AdminEdgeSettings) validate(externalBaseURL string) error {
 	if name == "" {
 		return fmt.Errorf("adminEdge.enabled: needs externalBaseURL with a servable hostname (not a wildcard, an IP address or a single label) to name the host the panel is served on")
 	}
+	if err := validateAccessListsMode("adminEdge", a.AccessListsMode, a.AccessLists); err != nil {
+		return err
+	}
 	if err := a.Host(name, Upstream{Scheme: "http", Host: "127.0.0.1", Port: 1}).Validate(); err != nil {
 		return fmt.Errorf("adminEdge: %w", err)
 	}
@@ -101,13 +108,14 @@ func (a AdminEdgeSettings) Host(hostname string, upstream Upstream) ProxyHost {
 			DisplayName: "Admin panel",
 			Labels:      map[string]string{DefaultAnnotationPrefix + "/managed-by": ManagedByAdminEdge},
 		},
-		AdminEdge:     true,
-		Domains:       []string{hostname},
-		Upstream:      upstream,
-		TLS:           a.TLS,
-		RobotsNoIndex: a.RobotsNoIndex,
-		Middlewares:   append([]string(nil), a.Middlewares...),
-		AccessLists:   append([]string(nil), a.AccessLists...),
+		AdminEdge:       true,
+		Domains:         []string{hostname},
+		Upstream:        upstream,
+		TLS:             a.TLS,
+		RobotsNoIndex:   a.RobotsNoIndex,
+		Middlewares:     append([]string(nil), a.Middlewares...),
+		AccessLists:     append([]string(nil), a.AccessLists...),
+		AccessListsMode: a.AccessListsMode,
 	}
 	if a.DNS != nil {
 		d := *a.DNS
@@ -117,7 +125,8 @@ func (a AdminEdgeSettings) Host(hostname string, upstream Upstream) ProxyHost {
 }
 
 // ValidateRefs cross-checks the block against the rest of the config: every
-// middleware and access list it names exists, and no enabled stored host
+// middleware and access list it names exists, every list in an
+// accessListsMode: any group is an allow-list, and no enabled stored host
 // claims the panel's hostname (the router keys by domain, so a stored host
 // sorting after the synthetic one would silently replace the panel's chain).
 // Called on every settings write and every object write while the block is
@@ -142,6 +151,15 @@ func (a AdminEdgeSettings) ValidateRefs(cfg Config, externalBaseURL string) erro
 	for _, l := range a.AccessLists {
 		if !als[l] {
 			return fmt.Errorf("adminEdge.accessLists: names access list %q, which does not exist", l)
+		}
+	}
+	if a.AccessListsMode == AccessListsModeAny {
+		// any composes allow-lists only, as on a proxy host.
+		refused := anyModeRefusals(cfg.AccessLists)
+		for _, l := range a.AccessLists {
+			if why, ok := refused[l]; ok {
+				return fmt.Errorf("adminEdge.accessLists: %q %s", l, why)
+			}
 		}
 	}
 	name := AdminEdgeHostname(externalBaseURL)

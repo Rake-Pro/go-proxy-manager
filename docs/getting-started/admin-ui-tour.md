@@ -359,7 +359,10 @@ own; **Renew now** forces it.
 Settings are four tabs in the title band over one object; any tab's Save commits the whole thing.
 Integrations is tabbed the same way, one tab per outbound system.
 API Tokens: **Edit** on a token changes its scopes and expiry in place; the
-secret keeps working, and only **Rotate** mints a new one.
+secret keeps working, and only **Rotate** mints a new one. **All reads** is
+what lets a token read the access log, analytics, health, the history list and
+the whole-config read (which lists API tokens, never their secrets); the
+per-subject read boxes do not.
 History lists every commit with its author. **Changes** on a commit opens
 every file it touched as a diff; tick **Compare** on two commits to see
 everything that changed between them, oldest to newest. Revert the whole

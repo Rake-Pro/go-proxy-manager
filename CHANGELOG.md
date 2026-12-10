@@ -7,6 +7,12 @@ All notable changes to go-proxy-manager are documented here. The format follows
 
 ### Added
 
+- Admin front door: `settings.adminEdge.accessListsMode` (`all`, the default,
+  or `any`) composes the panel's access lists exactly as on a proxy host, so
+  the panel can carry two allow-lists and admit a client either one allows.
+  `any` needs at least one list and refuses a list with `defaultAction: allow`,
+  a `geo.countryDeny` rule or basic-auth users, with the list named. The
+  Settings page has the same picker the host editor has.
 - Selectable client certificate key size: issuing a client certificate accepts
   `keyType` (`rsa-2048`, `rsa-3072` or `rsa-4096`; empty keeps the default
   `rsa-2048`), and anything else, including ECDSA types, is refused with `400`
@@ -767,6 +773,12 @@ vulnerability:
 
 ### Fixed
 
+- API Tokens form: an **All reads** switch grants `*:read`. The form could not
+  produce that scope, and ticking every read box does not add up to it, so a
+  token made in the UI could read the access log, analytics, health, history
+  and the whole-config read only as Full admin. The hint under the scope table
+  says so, editing a token that holds `*:read` shows the switch on, and
+  switching it off puts the read column back as it was.
 - Container image: the `gpm` user has fixed IDs again (uid 100, gid 101), set
   explicitly and before any package is installed, and the image build fails if
   they differ. They used to be whatever was free: dev builds from 2026-12-03 on

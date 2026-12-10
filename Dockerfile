@@ -34,7 +34,7 @@ RUN go build \
 # actually runs on every build. A cached layer silently pins whatever package
 # versions existed when the RUN line last changed, and the release gate then
 # fails on a CVE the repos already fixed (libexpat 2.8.3-r0 -> 2.8.4-r0, v1.0.32).
-FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS final
+FROM alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS final
 
 # Non-root user, with fixed IDs and created BEFORE any package is installed.
 # Data directories and secret files on existing installs are owned by 100:101,
