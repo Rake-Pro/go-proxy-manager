@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 # ---- build stage ----
-FROM golang:1.27.5-alpine@sha256:373193bcdbf03ded14f4fce730caddd5fd877bebf719d7829c50a75589e45c8d AS build
+FROM golang:1.27.5-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS build
 
 # Pure-Go build (modernc.org/sqlite is cgo-free).
 ENV CGO_ENABLED=0 \
@@ -34,7 +34,7 @@ RUN go build \
 # actually runs on every build. A cached layer silently pins whatever package
 # versions existed when the RUN line last changed, and the release gate then
 # fails on a CVE the repos already fixed (libexpat 2.8.3-r0 -> 2.8.4-r0, v1.0.32).
-FROM alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS final
+FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS final
 
 # Non-root user, with fixed IDs and created BEFORE any package is installed.
 # Data directories and secret files on existing installs are owned by 100:101,
