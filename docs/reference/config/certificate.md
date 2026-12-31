@@ -18,7 +18,7 @@ Every object also carries the shared keys `displayName`, `labels`, `tags` and `d
 
 | Key | Type | Default | Required | Description |
 |-----|------|---------|----------|-------------|
-| <span id="certificate-acme-email"></span> `email` | string | none | yes | ACME account contact. Let's Encrypt stopped sending expiration reminders in 2025; this is used for account/policy notices only. |
+| <span id="certificate-acme-email"></span> `email` | string | none | yes | ACME account contact: a bare email address, without a display name. Let's Encrypt stopped sending expiration reminders in 2025; this is used for account/policy notices only. |
 | <span id="certificate-acme-challenge"></span> `challenge` | string | `dns-01` when `dnsProvider` is set (so configs written before this field existed keep their behaviour), `http-01` otherwise | no | `dns-01` or `http-01`. |
 | <span id="certificate-acme-dns-provider"></span> `dnsProvider` | string | none | with `dns-01` | A [DNSProvider](dns-provider.md) name. Rejected with `http-01`. |
 | <span id="certificate-acme-directory-url"></span> `directoryURL` | string | Let's Encrypt production | no | Setting or changing it through the API needs the `admin` scope ([API token scopes](api-token.md#scopes)). |

@@ -233,7 +233,9 @@ func confineUpstreamPath(base, p string) string {
 	if out == base || strings.HasPrefix(out, base+"/") {
 		return out
 	}
-	log.Error().Str("path", logPath(p)).Str("base", base).
+	// Without the path: it is the request's, and no host is at hand here to
+	// say what of it may be logged (accessLog.redactPaths).
+	log.Error().Str("base", base).
 		Msg("dataplane: composed upstream path escaped the upstream base path; sending the base path instead")
 	return base + "/"
 }
@@ -307,21 +309,23 @@ func newProxyWith(target *url.URL, transport http.RoundTripper, hostName string,
 			applyHostHeader(pr.Out, hostHeader, pr.In.Host)
 			reassertIdentity(pr, identityHeaders)
 			// The ErrorHandler and ModifyResponse see only this outbound request,
-			// whose Host is the one sent upstream; an error page prints the host
-			// the client asked for (see errorPageHost).
-			pr.Out = pr.Out.WithContext(context.WithValue(pr.Out.Context(), routedHostKey{}, routedHost(pr.In.Host)))
+			// whose Host and path are the ones sent upstream; an error page prints
+			// the host the client asked for (see errorPageHost), and a log line
+			// names the path without the upstream base path (see requestLogPath).
+			pr.Out = pr.Out.WithContext(context.WithValue(pr.Out.Context(), inboundKey{},
+				inbound{host: routedHost(pr.In.Host), path: pr.In.URL.Path}))
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			if clientClosed(r, err) {
 				// Nobody is waiting for an answer: not an upstream failure, so no
 				// error page, no warning and no upstream-error count. The access
 				// log records 499 (see responseObserver).
-				log.Debug().Str("host", hostName).Str("path", logPath(r.URL.Path)).
+				log.Debug().Str("host", hostName).Str("path", requestLogPath(r)).
 					Msg("client closed the request before the upstream responded")
 				noteClientClosed(w, r)
 				return
 			}
-			ev := log.Warn().Str("host", hostName).Str("path", logPath(r.URL.Path)).Err(err)
+			ev := log.Warn().Str("host", hostName).Str("path", requestLogPath(r)).Err(err)
 			if fp, ok := pinMismatch(err); ok {
 				// A pinned upstream presented a certificate whose fingerprint is not
 				// pinned: name it, so the operator can compare it with the config.
@@ -814,6 +818,9 @@ type hostHandler struct {
 	// chainKey digests the host's access configuration (see hostChainKey). An
 	// open upgraded connection is closed when a reload changes it.
 	chainKey string
+
+	// redact is the host's compiled accessLog.redactPaths, or nil.
+	redact pathRedactor
 }
 
 // route returns the handler and upstream label for a request path: the
@@ -829,7 +836,7 @@ type hostHandler struct {
 // path a location covers always stays with that location.
 func (hh *hostHandler) route(path string) (http.Handler, string) {
 	for _, l := range hh.locations {
-		if l.prefix == "/" || path == l.prefix || strings.HasPrefix(path, l.prefix+"/") {
+		if underPathPrefix(path, l.prefix) {
 			return l.handler, l.upstream
 		}
 	}

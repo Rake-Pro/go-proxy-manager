@@ -55,6 +55,11 @@ func pinnedTLSConfig(pins [][sha256.Size]byte) *tls.Config {
 	}
 }
 
+// PinnedTLSConfig is pinnedTLSConfig for the other clients of gpm that pin a
+// server certificate (DNS sync's Pi-hole), so there is one pin check. Without
+// a pin that decodes it refuses every handshake.
+func PinnedTLSConfig(t model.UpstreamTLS) *tls.Config { return pinnedTLSConfig(pinDigests(t)) }
+
 // pinMismatchError is the cause of a refused pinned handshake. presented is
 // the leaf's SHA-256 in lower-case hex; it is public, so it is logged.
 type pinMismatchError struct{ presented string }

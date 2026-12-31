@@ -19,6 +19,7 @@ backend is dialled.
 | <span id="stream-host-access-lists"></span>  `accessLists` | []string | no | L4 access lists evaluated on the client IP (below). |
 | <span id="stream-host-idle-timeout"></span>  `idleTimeout` | string | no | **TCP only.** Go duration (`"10m"`, `"1h"`). A connection that carries no data in either direction for this long is closed. Unset: no idle limit, a connection lasts until it is closed ([TCP connection close](#tcp-connection-close)). After a half-close this timeout is the only bound: a transfer that keeps moving is never cut. |
 | <span id="stream-host-max-conns-per-source"></span>  `maxConnsPerSource` | int | no | **TCP only.** Open connections one client address (IPv6 by /56, as the UDP per-source cap) may hold to this host. A connection over the cap is closed after the access-list check and before the backend is dialled. Unset or `0`: no cap. |
+| <span id="stream-host-max-conns"></span>  `maxConns` | int | no | **TCP only.** Open connections to this host from all clients together. A connection over the cap is closed after the access-list and `maxConnsPerSource` checks and before a TLS handshake or a backend dial ([Total connection cap](#total-connection-cap)). Unset or `0`: no cap. |
 | <span id="stream-host-new-sessions-per-minute"></span>  `newSessionsPerMinute` | int | no | **UDP only.** New sessions one client address (IPv6 by /56) may open per minute, with a burst of the same size. The limit counts session attempts that reach the dial: a datagram dropped by another limit (full table, no free dial slot) costs nothing, a dial that fails still counts. A datagram that would open one over the limit is dropped silently (one log line per source) before the backend is dialled; datagrams on an open session are never limited. Unset or `0`: no limit. |
 
 ```yaml
@@ -46,7 +47,7 @@ the new shape: it is never silently accepted with no backend. See
 
 | Field | Type | Required | Notes |
 |-------|------|----------|-------|
-| <span id="stream-host-target-host"></span>  `host` | string | yes | Backend host. |
+| <span id="stream-host-target-host"></span>  `host` | string | yes | Backend hostname or IP address, with the same syntax as a proxy host's [`upstream.host`](proxy-host.md#proxy-host-upstream-host). |
 | <span id="stream-host-target-port"></span>  `port` | int | yes | 1-65535. |
 
 ## TCP connection close
@@ -61,8 +62,31 @@ A TCP stream forwards a half-close: a side that finishes sending does not end th
 | Without `idleTimeout`: 60 s pass after the first side finished and the other has not | Resets both peers (TCP RST), so a cut reply surfaces as a connection error and is never read as a complete one. The 60 s linger bound is fixed. |
 | A read or write error in either direction (a reset, an `idleTimeout` expiry) | Closes both sides at once. |
 
-- **Slot:** the connection holds its `maxConnsPerSource` slot until it is closed or reset.
+- **Slot:** the connection holds its `maxConnsPerSource` and `maxConns` slots until it is closed or reset.
 - **Long replies after a half-close:** a client that half-closes and then waits for a reply (`nc -N`, a request sent before `shutdown(SHUT_WR)`) gets the whole reply on a host with `idleTimeout`; without it, the reply must finish within 60 s of the half-close or the client sees a reset.
+
+## Total connection cap
+
+`maxConns` bounds what one TCP stream host can hold open, whatever the number of clients.
+
+- **What counts.** Every connection the access lists and `maxConnsPerSource` admitted, from then until it closes. A refused client never takes a slot.
+- **On a shared SNI port** each host has its own count, and a connection is attributed (and refused) only after its ClientHello was read.
+- **On a reload** a changed value applies to the next connection. Connections opened before the change count, and none of them is closed, also when the new cap is below the open count.
+- **When full** new connections are closed at once and gpm logs `stream: host is at maxConns; new connections are closed` at `WARN`, at most once a minute per host.
+- **Sizing.** Set it with `maxConnsPerSource`: a total cap alone lets one client take every slot. Keep it at or below what the backend accepts.
+- **Scope.** The count belongs to the open listener. Moving the host to another `listenPort`, or disabling and enabling it, starts a new count.
+
+```yaml
+name: mqtt
+listenPort: 8883
+protocol: tcp
+target:
+  host: 192.0.2.30
+  port: 8883
+maxConnsPerSource: 10
+maxConns: 500
+idleTimeout: 30m
+```
 
 ## L4 access lists (`accessLists`)
 
@@ -89,8 +113,8 @@ Behind an L4 balancer, enable `settings.proxyProtocol`, otherwise every
 connection looks like it came from the balancer and the rules match the wrong
 address.
 
-TCP limits are off unless set (`idleTimeout`, `maxConnsPerSource`, above);
-both are rejected on a `protocol: udp` host and apply to the TCP side of
+TCP limits are off unless set (`idleTimeout`, `maxConnsPerSource`, `maxConns`, above);
+all are rejected on a `protocol: udp` host and apply to the TCP side of
 `both`. The UDP limit `newSessionsPerMinute` is off unless set, is rejected on a
 `protocol: tcp` host and applies to the UDP side of `both`.
 

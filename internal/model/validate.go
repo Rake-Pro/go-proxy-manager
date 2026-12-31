@@ -3,6 +3,7 @@ package model
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"regexp"
 	"slices"
 	"sort"
@@ -131,7 +132,7 @@ func (c Config) Validate() error {
 		checkGroupRef := func(field, ref string) {
 			checkRef(&errs, "proxy host", h.Name, field, "upstreamGroup", ref, ugs)
 			if !h.Disabled && ref != "" && ugs[ref] && disabledUGs[ref] {
-				errs = append(errs, fmt.Errorf("proxy host %q: %s: upstreamGroup %q is disabled (enable the group or use a single upstream)", h.Name, field, ref))
+				errs = append(errs, refError("proxy host", h.Name, field, ref, "upstreamGroup %q is disabled (enable the group or use a single upstream)", ref))
 			}
 		}
 		checkGroupRef("upstreamGroupRef", h.UpstreamGroupRef)
@@ -331,7 +332,7 @@ func (c Config) Validate() error {
 	for _, m := range c.Middlewares {
 		if m.Auth != nil {
 			checkRef(&errs, "middleware", m.Name, "auth.identityProvider", "identityProvider", m.Auth.IdentityProvider, idps)
-			checkAuthAllowFromMode(&errs, fmt.Sprintf("middleware %q", m.Name), *m.Auth, idpTypes)
+			checkAuthAllowFromMode(&errs, "middleware", m.Name, "", *m.Auth, idpTypes)
 		}
 	}
 
@@ -387,8 +388,29 @@ func checkClientAuthRef(errs *[]error, ownerKind, ownerName string, tlsSettings 
 	ref := tlsSettings.ClientAuth.CARef
 	checkRef(errs, ownerKind, ownerName, "tls.clientAuth.caRef", "clientCA", ref, set)
 	if ref != "" && set[ref] && disabled[ref] {
-		*errs = append(*errs, fmt.Errorf("%sclientCA %q is disabled (a disabled trust anchor would fail the TLS reload; enable it or remove the mTLS requirement)", refPrefix(ownerKind, ownerName, "tls.clientAuth.caRef"), ref))
+		*errs = append(*errs, refError(ownerKind, ownerName, "tls.clientAuth.caRef", ref, "clientCA %q is disabled (a disabled trust anchor would fail the TLS reload; enable it or remove the mTLS requirement)", ref))
 	}
+}
+
+// RefError is a reference that does not resolve to a usable object. Field (the
+// dotted path of the reference) and Object (the name it holds) identify it: two
+// errors with the same pair are the same broken reference, whatever the text
+// says about why it is broken.
+type RefError struct {
+	Field  string
+	Object string
+	text   string
+}
+
+func (e *RefError) Error() string { return e.text }
+
+// refError builds a RefError whose text leads with refPrefix.
+func refError(ownerKind, ownerName, field, object, format string, args ...any) *RefError {
+	path := field
+	if ownerKind == "" {
+		path = ownerName + "." + field
+	}
+	return &RefError{Field: path, Object: object, text: refPrefix(ownerKind, ownerName, field) + fmt.Sprintf(format, args...)}
 }
 
 // refPrefix is the leading text of a reference error: the object ("proxy host
@@ -446,7 +468,7 @@ func checkAnyModeMembers(errs *[]error, ownerKind, ownerName, prefix, mode strin
 	}
 	for _, a := range names {
 		if why, ok := refused[a]; ok {
-			*errs = append(*errs, fmt.Errorf("%s%q %s", refPrefix(ownerKind, ownerName, prefix+"accessLists"), a, why))
+			*errs = append(*errs, refError(ownerKind, ownerName, prefix+"accessLists", a, "%q %s", a, why))
 		}
 	}
 }
@@ -456,7 +478,7 @@ func checkRef(errs *[]error, ownerKind, ownerName, field, refKind, ref string, s
 		return
 	}
 	if !set[ref] {
-		*errs = append(*errs, fmt.Errorf("%sreferences unknown %s %q", refPrefix(ownerKind, ownerName, field), refKind, ref))
+		*errs = append(*errs, refError(ownerKind, ownerName, field, ref, "references unknown %s %q", refKind, ref))
 	}
 }
 
@@ -472,10 +494,10 @@ func checkRef(errs *[]error, ownerKind, ownerName, field, refKind, ref string, s
 // the operator believes the LAN is exempt, every LAN client is challenged instead,
 // and nothing anywhere says why. An unresolvable provider is refused for the same
 // reason - the effective mode cannot be established, so neither can the promise.
-// owner is the already-quoted owner phrase ("middleware \"sso\"", "proxy host
-// \"app\"", ...), so an inline auth block on a host or location is held to the
-// same rule and reads the same way when it fails.
-func checkAuthAllowFromMode(errs *[]error, owner string, a AuthMiddleware, idpTypes map[string]string) {
+// loc is the location prefix ("" for a middleware or the host level), so an
+// inline auth block on a host or location is held to the same rule and reads the
+// same way when it fails.
+func checkAuthAllowFromMode(errs *[]error, ownerKind, ownerName, loc string, a AuthMiddleware, idpTypes map[string]string) {
 	if len(a.AllowFrom) == 0 || a.Mode != "" {
 		return // explicit modes are settled by the per-object validator
 	}
@@ -483,15 +505,15 @@ func checkAuthAllowFromMode(errs *[]error, owner string, a AuthMiddleware, idpTy
 	if !ok {
 		// The dangling-reference error above already names the missing provider;
 		// this adds why it matters for allowFrom specifically.
-		*errs = append(*errs, fmt.Errorf("%s: auth.allowFrom: needs a known auth mode, but auth.mode is unset and identityProvider %q does not resolve, so the effective mode cannot be determined - set auth.mode explicitly",
-			owner, a.IdentityProvider))
+		*errs = append(*errs, refError(ownerKind, ownerName, loc+"auth.allowFrom", a.IdentityProvider, "needs a known auth mode, but auth.mode is unset and identityProvider %q does not resolve, so the effective mode cannot be determined - set auth.mode explicitly",
+			a.IdentityProvider))
 		return
 	}
 	switch t {
 	case IdPTypeAuthRequest:
 	default:
-		*errs = append(*errs, fmt.Errorf("%s: auth.allowFrom: is only supported in auth-request and client-cert modes; auth.mode is unset, so it defaults to identityProvider %q's type (%q), where the exemption would be silently ignored - set auth.mode explicitly or remove auth.allowFrom",
-			owner, a.IdentityProvider, t))
+		*errs = append(*errs, refError(ownerKind, ownerName, loc+"auth.allowFrom", a.IdentityProvider, "is only supported in auth-request and client-cert modes; auth.mode is unset, so it defaults to identityProvider %q's type (%q), where the exemption would be silently ignored - set auth.mode explicitly or remove auth.allowFrom",
+			a.IdentityProvider, t))
 	}
 }
 
@@ -506,11 +528,7 @@ func checkInlineAuth(errs *[]error, ownerKind, ownerName, loc string, a *AuthMid
 		return
 	}
 	checkRef(errs, ownerKind, ownerName, loc+"auth.identityProvider", "identityProvider", a.IdentityProvider, idps)
-	owner := fmt.Sprintf("%s %q", ownerKind, ownerName)
-	if loc != "" {
-		owner += ": " + strings.TrimSuffix(loc, ": ")
-	}
-	checkAuthAllowFromMode(errs, owner, *a, idpTypes)
+	checkAuthAllowFromMode(errs, ownerKind, ownerName, loc, *a, idpTypes)
 }
 
 // certCovers reports whether a certificate's domain list covers name, using the
@@ -580,11 +598,16 @@ func (c Config) Warnings() []string {
 	// mode from its provider is not applied at all (written with an explicit
 	// mode it is a load error). A forward-auth gate refuses every user of a
 	// provider that maps no role even without requiredRoles (forwardAuthGate
-	// admits only a mapped role). They are warnings so that a config that loads
+	// admits only a mapped role). An oidc gate without requiredRoles does so
+	// only when the provider HAS a roleMapping that maps nothing: without the
+	// block any signed-in user passes, with it the user needs a role (see
+	// dataOIDC.authorized). They are warnings so that a config that loads
 	// today keeps loading.
 	idpMapsRoles := map[string]bool{}
+	idpHasMapping := map[string]bool{}
 	for _, p := range c.IdentityProviders {
 		rm := p.RoleMapping
+		idpHasMapping[p.Name] = rm != nil
 		idpMapsRoles[p.Name] = rm != nil && (len(rm.AdminGroups) > 0 || len(rm.UserGroups) > 0 || rm.DefaultRole != "")
 	}
 	checkRequiredRoles := func(owner string, a *AuthMiddleware) {
@@ -598,6 +621,9 @@ func (c Config) Warnings() []string {
 		if len(a.RequiredRoles) == 0 {
 			if _, known := idpTypes[a.IdentityProvider]; known && mode == AuthModeForwardAuth && !idpMapsRoles[a.IdentityProvider] {
 				out = append(out, fmt.Sprintf("%s: auth: a forward-auth gate admits only a user with a role, but the roleMapping of identity provider %q gives no user a role, so every request is refused; map groups to roles on the provider (roleMapping.adminGroups, userGroups or defaultRole)", owner, a.IdentityProvider))
+			}
+			if mode == AuthModeOIDC && idpTypes[a.IdentityProvider] == IdPTypeOIDC && idpHasMapping[a.IdentityProvider] && !idpMapsRoles[a.IdentityProvider] {
+				out = append(out, fmt.Sprintf("%s: auth: the roleMapping of identity provider %q is set but gives no user a role, so an oidc gate refuses every user; map groups to roles on the provider (roleMapping.adminGroups, userGroups or defaultRole), or remove roleMapping to admit any signed-in user", owner, a.IdentityProvider))
 			}
 			return
 		}
@@ -621,6 +647,16 @@ func (c Config) Warnings() []string {
 			out = append(out, fmt.Sprintf("%s: auth.requiredRoles is set but the roleMapping of identity provider %q gives no user a role, so every request is refused; map groups to roles on the provider or remove requiredRoles", owner, a.IdentityProvider))
 		}
 	}
+	checkClientCertRoles := func(owner string, a *AuthMiddleware) {
+		if a == nil || a.Mode != AuthModeClientCert {
+			return
+		}
+		for _, k := range slices.Sorted(maps.Keys(a.ClientCertRoles)) {
+			if clientCertRoleKeyDead(k) {
+				out = append(out, fmt.Sprintf("%s: auth.clientCertRoles: key %q can match no certificate: a key that contains \"=\" is compared with the full subject only, and gpm never writes a subject that way; use the exact subject (for example \"CN=ops,O=Example\": upper-case attribute names, no space after the comma, most specific attribute first)", owner, k))
+			}
+		}
+	}
 	for _, m := range c.Middlewares {
 		if m.Auth != nil && m.Auth.Mode == AuthModeClientCert {
 			clientCertMWs[m.Name] = true
@@ -629,12 +665,15 @@ func (c Config) Warnings() []string {
 			oidcMWs[m.Name] = p
 		}
 		checkRequiredRoles(fmt.Sprintf("middleware %q", m.Name), m.Auth)
+		checkClientCertRoles(fmt.Sprintf("middleware %q", m.Name), m.Auth)
 	}
 	for _, h := range c.ProxyHosts {
 		checkClientCertMode(&out, h, clientCertMWs)
 		checkRequiredRoles(fmt.Sprintf("proxy host %q", h.Name), h.Auth)
+		checkClientCertRoles(fmt.Sprintf("proxy host %q", h.Name), h.Auth)
 		for _, l := range h.Locations {
 			checkRequiredRoles(fmt.Sprintf("proxy host %q: location %q", h.Name, l.Path), l.Auth)
+			checkClientCertRoles(fmt.Sprintf("proxy host %q: location %q", h.Name, l.Path), l.Auth)
 		}
 		if h.TLS.MinTLSVersion == "1.3" && !h.TLS.ForceSSL {
 			out = append(out, fmt.Sprintf("proxy host %q: tls.minTLSVersion is \"1.3\" but tls.forceSSL is off, so the host is also served on the plain HTTP listener; set tls.forceSSL: true", h.Name))
@@ -702,7 +741,7 @@ func (c Config) Warnings() []string {
 	// loads, and fails only when a challenge is attempted. A placeholder is
 	// resolved only then, so it cannot be checked here.
 	for _, p := range c.DNSProviders {
-		key := map[string]string{DNSProviderACMEDNS: "baseURL", DNSProviderWebhook: "url"}[p.Provider]
+		key := p.urlConfigKey()
 		if key == "" || !IsTruthyConfig(string(p.Config["allowInsecureLocal"])) || p.Config[key].IsPlaceholder() {
 			continue
 		}
@@ -755,6 +794,7 @@ func (c Config) Warnings() []string {
 	for _, o := range owners {
 		out = append(out, invalidDomainsMessage(o, invalid[o])+"; edit the domains (new writes that add such a domain are refused)")
 	}
+	out = append(out, fieldIssueWarnings(c.FieldIssues())...)
 	return out
 }
 

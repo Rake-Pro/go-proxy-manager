@@ -8,7 +8,11 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"net/url"
+	"regexp"
+	"strings"
 
+	"github.com/Rake-Pro/go-proxy-manager/internal/model"
 	"github.com/coreos/go-oidc/v3/oidc"
 	"golang.org/x/oauth2"
 )
@@ -36,6 +40,7 @@ type Client struct {
 	verifier    *oidc.IDTokenVerifier
 	oauth2Cfg   *oauth2.Config
 	groupsClaim string
+	endSession  *url.URL // end_session_endpoint from discovery; nil when not published
 }
 
 // New performs OIDC discovery against IssuerURL and builds the verifier and
@@ -43,7 +48,7 @@ type Client struct {
 func New(ctx context.Context, cfg Config) (*Client, error) {
 	provider, err := oidc.NewProvider(ctx, cfg.IssuerURL)
 	if err != nil {
-		return nil, fmt.Errorf("oidc discovery: %w", err)
+		return nil, fmt.Errorf("oidc discovery: %w", discoveryError(err))
 	}
 
 	scopes := cfg.Scopes
@@ -66,14 +71,93 @@ func New(ctx context.Context, cfg Config) (*Client, error) {
 		Scopes:       scopes,
 	}
 
+	// Optional metadata: a value that does not decode or is not an absolute
+	// http(s) URL counts as not published.
+	var meta struct {
+		EndSession string `json:"end_session_endpoint"`
+	}
+	var endSession *url.URL
+	if err := provider.Claims(&meta); err == nil {
+		if u, err := url.Parse(meta.EndSession); err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Host != "" {
+			endSession = u
+		}
+	}
+
 	return &Client{
 		cfg:         cfg,
+		endSession:  endSession,
 		provider:    provider,
 		verifier:    verifier,
 		oauth2Cfg:   oauth2Cfg,
 		groupsClaim: groupsClaim,
 	}, nil
 }
+
+// statusBodyRe matches go-oidc's error for a discovery answer other than 200:
+// the status line, then the whole response body.
+var statusBodyRe = regexp.MustCompile(`^([1-5][0-9][0-9])\b[^:]*: `)
+
+// discoveryError rewrites an error of oidc.NewProvider so that it holds neither
+// the user info nor the path or query of the configured issuer. Callers log it
+// for every sign-in attempt, before anybody has authenticated.
+func discoveryError(err error) error {
+	var mm *oidc.IssuerMismatchError
+	if errors.As(err, &mm) {
+		return fmt.Errorf("the discovery document names another issuer than issuerURL: configured %q, discovered %q (%s)",
+			model.RedactURL(mm.Provided), model.RedactURL(mm.Discovered), issuerDifference(mm.Provided, mm.Discovered))
+	}
+	if m := statusBodyRe.FindStringSubmatch(err.Error()); m != nil {
+		return fmt.Errorf("the provider answered the discovery request with HTTP %s", m[1])
+	}
+	return model.RedactURLError(err)
+}
+
+// issuerDifference says where two issuers differ without showing the parts
+// RedactURL hides.
+func issuerDifference(configured, discovered string) string {
+	if strings.TrimSuffix(configured, "/") == strings.TrimSuffix(discovered, "/") {
+		return "they differ only in a trailing slash"
+	}
+	c, cErr := url.Parse(configured)
+	d, dErr := url.Parse(discovered)
+	switch {
+	case cErr != nil || dErr != nil:
+		return "one of them is not a valid URL"
+	case c.User != nil && d.User == nil:
+		return "issuerURL contains user info, which an issuer never has"
+	case c.Scheme != d.Scheme || c.Host != d.Host:
+		return "they differ in the scheme or host"
+	}
+	return "they differ in the path or query"
+}
+
+var quotedRe = regexp.MustCompile(`"(?:[^"\\]|\\.)*"`)
+
+// redactQuotedURLs applies model.RedactURL to every quoted URL in the text of
+// err. go-oidc and oauth2 flatten the errors they wrap, so the *url.Error with
+// the key set URL and the expected issuer are only there as text.
+func redactQuotedURLs(err error) error {
+	text := quotedRe.ReplaceAllStringFunc(err.Error(), func(q string) string {
+		if !strings.Contains(q, "://") {
+			return q
+		}
+		return `"` + model.RedactURL(q[1:len(q)-1]) + `"`
+	})
+	if text == err.Error() {
+		return err
+	}
+	return redactedText{text, err}
+}
+
+// redactedText is an error with its text replaced; the original stays reachable
+// for errors.Is and errors.As.
+type redactedText struct {
+	text string
+	err  error
+}
+
+func (e redactedText) Error() string { return e.text }
+func (e redactedText) Unwrap() error { return e.err }
 
 // AuthCodeURL builds the authorization URL. When the client uses PKCE, it adds
 // the S256 code challenge derived from verifier; it always adds the nonce.
@@ -83,6 +167,21 @@ func (c *Client) AuthCodeURL(state, nonce, verifier string) string {
 		opts = append(opts, oauth2.S256ChallengeOption(verifier))
 	}
 	return c.oauth2Cfg.AuthCodeURL(state, opts...)
+}
+
+// EndSessionURL returns the provider's RP-initiated logout URL with
+// post_logout_redirect_uri set to postLogout, or ok=false when the provider's
+// discovery document publishes no end_session_endpoint.
+func (c *Client) EndSessionURL(postLogout string) (string, bool) {
+	if c.endSession == nil {
+		return "", false
+	}
+	u := *c.endSession
+	q := u.Query()
+	q.Set("client_id", c.cfg.ClientID)
+	q.Set("post_logout_redirect_uri", postLogout)
+	u.RawQuery = q.Encode()
+	return u.String(), true
 }
 
 // Claims holds the verified identity claims extracted from the ID token.
@@ -108,7 +207,7 @@ func (c *Client) Exchange(ctx context.Context, code, verifier, expectedNonce str
 
 	tok, err := c.oauth2Cfg.Exchange(ctx, code, exchangeOpts...)
 	if err != nil {
-		return nil, fmt.Errorf("token exchange: %w", err)
+		return nil, fmt.Errorf("token exchange: %w", redactQuotedURLs(model.RedactURLError(err)))
 	}
 
 	rawID, ok := tok.Extra("id_token").(string)
@@ -118,7 +217,7 @@ func (c *Client) Exchange(ctx context.Context, code, verifier, expectedNonce str
 
 	idToken, err := c.verifier.Verify(ctx, rawID)
 	if err != nil {
-		return nil, fmt.Errorf("verify id_token: %w", err)
+		return nil, fmt.Errorf("verify id_token: %w", redactQuotedURLs(err))
 	}
 
 	if idToken.Nonce != expectedNonce {

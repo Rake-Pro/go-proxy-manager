@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -105,6 +106,9 @@ var (
 	// at the write boundary keeps such a rule out of git entirely (fail closed),
 	// rather than committing a config that can only be served as deny-all.
 	ErrGeoDBUnavailable = errors.New("geo rules configured but no GeoIP database is loaded")
+	// ErrFileMismatch is returned when the file a delete would remove holds an
+	// object of another name: that object was not the one checked.
+	ErrFileMismatch = errors.New("the file holds a different object")
 	// ErrNotRevertible is returned when the object kind must never be restored
 	// from history. APIToken is the only one: its file carries a tokenHash, so
 	// restoring an older revision would silently revive a secret the operator
@@ -233,7 +237,7 @@ func loadedCollisions(cfg model.Config, settings model.Settings, err error) map[
 	return domainKeyOwners(cfg, settings)
 }
 
-// checkRestoredLocked runs the domain-key, discovery-reference and compile
+// checkRestoredLocked runs the domain-key, settings-reference and compile
 // checks for a write that replaced files on disk (Revert, RevertObject,
 // Restore): restored is the new
 // tree, cur the config loaded before the tree changed. An invalid domain the
@@ -251,9 +255,26 @@ func (s *Store) checkRestoredLocked(restored model.Config, restoredSettings mode
 	if err := model.InvalidDomainsError(invalid, restored.InvalidDomains()); err != nil {
 		log.Warn().Err(err).Msg("config store: the restored config holds a domain that is not a hostname; it loads with a config warning, edit the domain")
 	}
-	if err := checkDiscoveryRefs(curErr == nil && discoveryRefs(cur, curSettings) == nil, restored, restoredSettings); err != nil {
+	var refs refErrorSet
+	var issues []model.FieldIssue
+	if curErr == nil {
+		refs = settingsRefErrors(cur, curSettings)
+		issues = append(cur.FieldIssues(), curSettings.FieldIssues()...)
+	}
+	if err := checkSettingsRefs(refs, restored, restoredSettings, false); err != nil {
 		return err
 	}
+	// Same as an invalid domain: stored once, loads, never blocks a rollback.
+	if err := model.NewFieldIssuesError(issues, append(restored.FieldIssues(), restoredSettings.FieldIssues()...)); err != nil {
+		log.Warn().Err(err).Msg("config store: the restored config holds a value that new writes refuse; it loads with a config warning, edit the value")
+	}
+	// CheckNewErrorPageTemplates is not run here on purpose. An object write runs
+	// it to tell the author at once that a template is outside the allow-list;
+	// the data plane never executes such a template either way (it skips it with
+	// a warning and serves the next fallback page), so nothing depends on the
+	// check to stay safe. A template written before the check existed is in
+	// history and was accepted then, and it cannot be told apart from any other
+	// here, so the check would block a rollback to a state that was valid.
 	return s.checkCompilesLocked(restored, restoredSettings, func() (model.Config, model.Settings, error) {
 		return cur, curSettings, curErr
 	})
@@ -353,28 +374,104 @@ func checkAdminEdge(cfg model.Config, settings model.Settings) error {
 // takes the same treatment: the access lists settings.pathBlock exempts.
 func discoveryRefs(cfg model.Config, settings model.Settings) error {
 	settings.IngressDiscovery.AnnotationPrefixMigrate = true
-	if err := settings.IngressDiscovery.ValidateRefs(cfg); err != nil {
-		return err
-	}
-	if err := settings.DockerDiscoveryResolved().ValidateRefs(cfg); err != nil {
-		return err
-	}
-	return settings.ValidatePathBlockRefs(cfg)
+	return errors.Join(
+		settings.IngressDiscovery.ValidateRefs(cfg),
+		settings.DockerDiscoveryResolved().ValidateRefs(cfg),
+		settings.ValidatePathBlockRefs(cfg),
+	)
 }
 
-// checkDiscoveryRefs refuses a write whose result fails discoveryRefs: a
-// template reference that no longer resolves fails the next derived host's
-// batch, and with it that source's whole reconcile on every poll (and an access
-// list settings.pathBlock exempts would stop exempting anyone). When the
-// stored config already fails the check (storedOK false) the write is let
-// through with a warning, as checkCompilesLocked does, so the stored state
-// can be repaired one write at a time.
-func checkDiscoveryRefs(storedOK bool, result model.Config, settings model.Settings) error {
-	err := discoveryRefs(result, settings)
-	if err == nil || storedOK {
-		return err
+// refErrorSet is the settings reference errors a config has, by refKey. nil
+// means there is no config to compare with (the stored one does not load).
+type refErrorSet map[string]bool
+
+// refKey identifies a reference error by where the reference is and what it
+// names, not by its text: the same broken reference reads differently once one
+// of two reasons is repaired.
+func refKey(err error) string {
+	var ref *model.RefError
+	if errors.As(err, &ref) {
+		return ref.Field + "\x00" + ref.Object
 	}
-	log.Warn().Err(err).Msg("config store: the stored config already fails the settings reference check (discovery templates, pathBlock); accepting the write so it can be repaired")
+	return err.Error()
+}
+
+// settingsRefErrors returns the reference errors of settings against cfg: the
+// discovery templates and the path block exemption (discoveryRefs), and the
+// identity providers the admin login depends on.
+func settingsRefErrors(cfg model.Config, settings model.Settings) refErrorSet {
+	login := settings.AdminLoginIssues(cfg)
+	set := refErrorSet{}
+	for _, err := range append(splitErrors(discoveryRefs(cfg, settings)), login.Unresolved...) {
+		set[refKey(err)] = true
+	}
+	if login.Lockout != nil {
+		set[refKey(login.Lockout)] = true
+	}
+	return set
+}
+
+// splitErrors flattens an errors.Join tree into its single errors, in order.
+func splitErrors(err error) []error {
+	if err == nil {
+		return nil
+	}
+	j, ok := err.(interface{ Unwrap() []error })
+	if !ok {
+		return []error{err}
+	}
+	var out []error
+	for _, e := range j.Unwrap() {
+		out = append(out, splitErrors(e)...)
+	}
+	return out
+}
+
+// checkSettingsRefs refuses a write whose result has a settings reference
+// error the stored config (before) does not have. A discovery template
+// reference that no longer resolves fails the next derived host's batch, and
+// with it that source's whole reconcile on every poll; an access list
+// settings.pathBlock exempts would stop exempting anyone; and when no listed
+// identity provider can sign anyone in, an SSO-only admin login has no way in.
+// A write that leaves the errors as they are or removes some passes, so a
+// stored config that already fails (a hand edit, a git pull, an older gpm) can
+// be repaired one write at a time.
+//
+// A single admin login provider that does not resolve beside a working one
+// locks nobody out: only a settings write that adds the name is refused, so a
+// typo lands on its author. Every other write is let through with a warning, a
+// revert or restore above all: it is never refused for a state in which someone
+// can still sign in.
+//
+// With no stored config to compare with, the write is the way out of a config
+// that does not load: a discovery or path block error is then only logged, but
+// a total lockout is still refused, because nothing in the panel could repair
+// it afterwards.
+func checkSettingsRefs(before refErrorSet, result model.Config, settings model.Settings, settingsWrite bool) error {
+	var added, kept []error
+	sortOut := func(errs []error, tolerate bool) {
+		for _, err := range errs {
+			if tolerate || before[refKey(err)] {
+				kept = append(kept, err)
+			} else {
+				added = append(added, err)
+			}
+		}
+	}
+	sortOut(splitErrors(discoveryRefs(result, settings)), before == nil)
+	login := settings.AdminLoginIssues(result)
+	newLockout := login.Lockout != nil && !before[refKey(login.Lockout)]
+	if login.Lockout != nil {
+		sortOut([]error{login.Lockout}, false)
+	}
+	// A new lockout's message names the unresolved providers already.
+	sortOut(login.Unresolved, !settingsWrite || newLockout)
+	if len(added) > 0 {
+		return errors.Join(added...)
+	}
+	if len(kept) > 0 {
+		log.Warn().Err(errors.Join(kept...)).Msg("config store: the resulting config fails the settings reference check (discovery templates, pathBlock, adminAuth) in a way that does not block this write; repair the references named")
+	}
 	return nil
 }
 
@@ -386,6 +483,15 @@ func (s *Store) Init(ctx context.Context) error {
 
 	if err := s.checkLegacyKindDirs(); err != nil {
 		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	ctx = context.WithoutCancel(ctx) // see startWrite
+	// A crash of the previous process can have left a lock. Only a first start
+	// commits below, so a lock that cannot be removed does not stop this one.
+	if err := s.git.ClearLocks(ctx, true); err != nil {
+		log.Warn().Err(err).Msg("config store: a git lock is in the way of config writes")
 	}
 	if err := os.MkdirAll(s.dir, 0o750); err != nil {
 		return err
@@ -406,7 +512,7 @@ func (s *Store) Init(ctx context.Context) error {
 		}
 	}
 	if head, err := s.git.Head(ctx); err == nil && head == "" {
-		if _, err := s.git.CommitAll(ctx, "Initialise go-proxy-manager config", Author{}); err != nil {
+		if _, err := s.commitLocked(ctx, "Initialise go-proxy-manager config", Author{}); err != nil {
 			return err
 		}
 	}
@@ -545,8 +651,72 @@ func (s *Store) loadLocked() (model.Config, model.Settings, error) {
 		cfg.ConfigWarnings = append(cfg.ConfigWarnings, strings.ReplaceAll(err.Error(), "\n", "; ")+
 			" (discovery reconcile fails for hosts derived from that template or profile until the reference is fixed)")
 	}
+	// The same for the admin login: a config that locks operators out still
+	// serves traffic, so it is reported, not refused.
+	login := settings.AdminLoginIssues(cfg)
+	if login.Lockout != nil {
+		cfg.ConfigWarnings = append(cfg.ConfigWarnings, login.Lockout.Error()) // names the unresolved ones too
+	} else {
+		for _, err := range login.Unresolved {
+			cfg.ConfigWarnings = append(cfg.ConfigWarnings, err.Error())
+		}
+	}
+	cfg.ConfigWarnings = append(cfg.ConfigWarnings, settings.FieldIssueWarnings()...)
 
 	return cfg, settings, nil
+}
+
+// startWrite is called by every write right before it changes the first file. A
+// request that is already cancelled, or a repository another git process holds,
+// ends here with nothing touched. From here on the write runs on the returned
+// context, which no request can cancel: a client that disconnects must not stop
+// git half way through a tree change, or between a commit and the reply. Each
+// git command has its own timeout (gitStepTimeout). Callers hold s.mu.
+func (s *Store) startWrite(ctx context.Context) (context.Context, error) {
+	if err := ctx.Err(); err != nil {
+		return ctx, err
+	}
+	if err := s.git.ClearLocks(ctx, false); err != nil {
+		return ctx, err
+	}
+	return context.WithoutCancel(ctx), nil
+}
+
+// commitLocked is git's CommitAll with an unambiguous result: an error means
+// the change is not in HEAD and the index matches HEAD again, so the caller only
+// has to put its files back. git can fail after it moved HEAD (killed while it
+// was finishing up); undoing that write on disk would make the next commit
+// revert it without a word, so it counts as the success it is. A moved HEAD
+// alone does not prove that: a hook or an operator can have committed something
+// else, which also makes git refuse this commit. Only a clean tree does, and
+// without one the commit is tried once more on the new HEAD. ctx comes from
+// startWrite. Callers hold s.mu.
+func (s *Store) commitLocked(ctx context.Context, message string, author Author) (string, error) {
+	before, err := s.git.Head(ctx)
+	if err != nil {
+		return "", err
+	}
+	sha, err := s.git.CommitAll(ctx, message, author)
+	if err == nil {
+		return sha, nil
+	}
+	if after, herr := s.git.Head(ctx); herr == nil && after != before {
+		if clean, cerr := s.git.IsClean(ctx); cerr == nil && clean {
+			log.Warn().Err(err).Str("commit", after).Msg("config store: git reported an error after it had committed; the change is stored")
+			return after, nil
+		}
+		log.Warn().Err(err).Str("head", after).Msg("config store: another commit landed during this one; trying once more")
+		if sha, err = s.git.CommitAll(ctx, message, author); err == nil {
+			if sha == "" { // nothing left to commit: it was stored after all
+				return after, nil
+			}
+			return sha, nil
+		}
+	}
+	if rerr := s.git.ResetIndex(ctx); rerr != nil {
+		log.Error().Err(rerr).Msg("config store: could not reset the git index after a failed commit")
+	}
+	return "", err
 }
 
 // Save validates obj, verifies the whole resulting config still has intact
@@ -595,6 +765,9 @@ func (s *Store) save(ctx context.Context, obj model.Object, author Author, creat
 		}
 		snaps = append(snaps, snap)
 	}
+	if ctx, err = s.startWrite(ctx); err != nil {
+		return "", err
+	}
 	// The object moves to its own file: its old, differently named file goes
 	// in the same commit, so the object is never stored twice. Removed before
 	// the write, as in SaveBatch, so a remove can never take the new file with
@@ -610,7 +783,7 @@ func (s *Store) save(ctx context.Context, obj model.Object, author Author, creat
 		return "", err
 	}
 	msg := fmt.Sprintf("%s %q: update", obj.Kind(), obj.GetMeta().Name)
-	sha, err := s.git.CommitAll(ctx, msg, author)
+	sha, err := s.commitLocked(ctx, msg, author)
 	if err != nil {
 		// A write that is on disk but not committed would go live at the next
 		// reload and be swept into the next writer's commit.
@@ -705,7 +878,8 @@ func (s *Store) prepareSaveLocked(obj model.Object, now time.Time) (string, any,
 	collisions := domainKeyOwners(cfg, settings)
 	storedPages := cfg.ErrorPagesByHost()
 	invalid := cfg.InvalidDomains()
-	refsOK := discoveryRefs(cfg, settings) == nil
+	refs := settingsRefErrors(cfg, settings)
+	issues := cfg.FieldIssues()
 	merged := withObject(&cfg, obj)
 	if err := merged.Validate(); err != nil {
 		return "", nil, false, nil, err
@@ -713,7 +887,7 @@ func (s *Store) prepareSaveLocked(obj model.Object, now time.Time) (string, any,
 	if err := checkAdminEdge(merged, settings); err != nil {
 		return "", nil, false, nil, err
 	}
-	if err := checkDiscoveryRefs(refsOK, merged, settings); err != nil {
+	if err := checkSettingsRefs(refs, merged, settings, false); err != nil {
 		return "", nil, false, nil, err
 	}
 	if err := s.checkGeoAvailable(merged); err != nil {
@@ -726,6 +900,9 @@ func (s *Store) prepareSaveLocked(obj model.Object, now time.Time) (string, any,
 		return "", nil, false, nil, err
 	}
 	if err := model.InvalidDomainsError(invalid, merged.InvalidDomains()); err != nil {
+		return "", nil, false, nil, err
+	}
+	if err := model.NewFieldIssuesError(issues, merged.FieldIssues()); err != nil {
 		return "", nil, false, nil, err
 	}
 	if err := merged.CheckNewErrorPageTemplates(storedPages); err != nil {
@@ -766,13 +943,18 @@ func (s *Store) Delete(ctx context.Context, kind, name string, author Author) (s
 	if err != nil {
 		return "", err
 	}
+	// The checks below are about the object NAMED name, the removal is of the
+	// file name.yaml: they must be the same object.
+	if err := s.checkFileHolds(path, name); err != nil {
+		return "", err
+	}
 	if err := withoutObject(&cfg, kind, name).Validate(); err != nil {
 		return "", fmt.Errorf("%w: %v", ErrDanglingRef, err)
 	}
 	if err := checkAdminEdge(withoutObject(&cfg, kind, name), settings); err != nil {
 		return "", fmt.Errorf("%w: %v", ErrDanglingRef, err)
 	}
-	if err := checkDiscoveryRefs(discoveryRefs(cfg, settings) == nil, withoutObject(&cfg, kind, name), settings); err != nil {
+	if err := checkSettingsRefs(settingsRefErrors(cfg, settings), withoutObject(&cfg, kind, name), settings, false); err != nil {
 		return "", fmt.Errorf("%w: %v", ErrDanglingRef, err)
 	}
 
@@ -780,11 +962,14 @@ func (s *Store) Delete(ctx context.Context, kind, name string, author Author) (s
 	if err != nil {
 		return "", err
 	}
+	if ctx, err = s.startWrite(ctx); err != nil {
+		return "", err
+	}
 	if err := os.Remove(path); err != nil {
 		return "", err
 	}
 	msg := fmt.Sprintf("%s %q: delete", kind, name)
-	sha, err := s.git.CommitAll(ctx, msg, author)
+	sha, err := s.commitLocked(ctx, msg, author)
 	if err != nil {
 		restoreFiles([]fileState{snap})
 		return "", err
@@ -816,7 +1001,8 @@ func (s *Store) SaveBatch(ctx context.Context, objs []model.Object, message stri
 	collisions := domainKeyOwners(cfg, settings)
 	storedPages := cfg.ErrorPagesByHost()
 	invalid := cfg.InvalidDomains()
-	refsOK := discoveryRefs(cfg, settings) == nil
+	refs := settingsRefErrors(cfg, settings)
+	issues := cfg.FieldIssues()
 	merged := cfg
 	for _, o := range objs {
 		merged = withObject(&merged, o)
@@ -827,7 +1013,7 @@ func (s *Store) SaveBatch(ctx context.Context, objs []model.Object, message stri
 	if err := checkAdminEdge(merged, settings); err != nil {
 		return "", fmt.Errorf("batch validation failed: %w", err)
 	}
-	if err := checkDiscoveryRefs(refsOK, merged, settings); err != nil {
+	if err := checkSettingsRefs(refs, merged, settings, false); err != nil {
 		return "", fmt.Errorf("batch validation failed: %w", err)
 	}
 	if err := s.checkGeoAvailable(merged); err != nil {
@@ -843,6 +1029,9 @@ func (s *Store) SaveBatch(ctx context.Context, objs []model.Object, message stri
 		return "", fmt.Errorf("batch validation failed: %w", err)
 	}
 	if err := model.InvalidDomainsError(invalid, merged.InvalidDomains()); err != nil {
+		return "", fmt.Errorf("batch validation failed: %w", err)
+	}
+	if err := model.NewFieldIssuesError(issues, merged.FieldIssues()); err != nil {
 		return "", fmt.Errorf("batch validation failed: %w", err)
 	}
 	if err := s.checkCompilesLocked(merged, settings, s.loadLocked); err != nil {
@@ -869,6 +1058,9 @@ func (s *Store) SaveBatch(ctx context.Context, objs []model.Object, message stri
 			return "", err
 		}
 		snaps = append(snaps, snap)
+	}
+	if ctx, err = s.startWrite(ctx); err != nil {
+		return "", err
 	}
 	// Strays go first: a file one member leaves may be the file another member
 	// is written to.
@@ -902,7 +1094,7 @@ func (s *Store) SaveBatch(ctx context.Context, objs []model.Object, message stri
 	if message == "" {
 		message = "Import configuration"
 	}
-	sha, err := s.git.CommitAll(ctx, message, author)
+	sha, err := s.commitLocked(ctx, message, author)
 	if err != nil {
 		restoreFiles(snaps)
 		return "", err
@@ -994,6 +1186,7 @@ func findObject(cfg model.Config, kind, name string) (model.Object, bool) {
 type fileState struct {
 	path   string
 	data   []byte
+	mode   os.FileMode // permission bits
 	exists bool
 	// link is the target of a symbolic link at path (a link inside the config
 	// dir, see readInDir). A write replaces such a link and a delete removes
@@ -1010,8 +1203,12 @@ func snapshotFile(root, path string) (fileState, error) {
 		}
 		return fileState{}, err
 	}
-	f := fileState{path: path, data: b, exists: true}
-	if fi, err := os.Lstat(path); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return fileState{}, err
+	}
+	f := fileState{path: path, data: b, mode: fi.Mode().Perm(), exists: true}
+	if fi.Mode()&os.ModeSymlink != 0 {
 		if f.link, err = os.Readlink(path); err != nil {
 			return fileState{}, err
 		}
@@ -1027,7 +1224,7 @@ func restoreFiles(snaps []fileState) {
 		if f.link != "" {
 			err = restoreLink(f)
 		} else if f.exists {
-			err = os.WriteFile(f.path, f.data, 0o640)
+			err = replaceFile(f.path, f.data, f.mode)
 		} else if err = os.Remove(f.path); os.IsNotExist(err) {
 			err = nil
 		}
@@ -1036,6 +1233,29 @@ func restoreFiles(snaps []fileState) {
 				Msg("config store: could not roll back a failed batch; the working tree may hold uncommitted changes")
 		}
 	}
+}
+
+// replaceFile writes data to path with the given permission bits: a temporary
+// file in the same directory, renamed over path, so the content is never
+// readable under wider permissions and a read-only file can be put back.
+func replaceFile(path string, data []byte, mode os.FileMode) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	defer os.Remove(name) // a no-op once renamed
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(name, mode); err != nil {
+		return err
+	}
+	return os.Rename(name, path)
 }
 
 // restoreLink puts the link f held back at f.path. The link's target was never
@@ -1116,7 +1336,10 @@ func (s *Store) ApplyBatch(ctx context.Context, upserts []model.Object, deletes 
 	collisions := domainKeyOwners(cfg, settings)
 	storedPages := cfg.ErrorPagesByHost()
 	invalid := cfg.InvalidDomains()
-	refsOK := discoveryRefs(cfg, settings) == nil
+	refs := settingsRefErrors(cfg, settings)
+	// A value a stored discovery template holds is stamped on every host
+	// derived from it, so it is not new here (see NewFieldIssuesError).
+	issues := append(cfg.FieldIssues(), settings.FieldIssues()...)
 	// The stored objects a delete names, captured for the guard before
 	// withObject below can overwrite cfg's shared backing arrays.
 	delExisting := map[ObjectRef]model.Object{}
@@ -1200,6 +1423,13 @@ func (s *Store) ApplyBatch(ctx context.Context, upserts []model.Object, deletes 
 				continue
 			}
 		}
+		// Skipped like any object the caller may not touch, not failed: this
+		// caller is a reconciler, and an error would stop it on every poll.
+		if err := s.checkFileHolds(path, ref.Name); err != nil {
+			log.Warn().Err(err).Str("kind", ref.Kind).Str("name", ref.Name).
+				Msg("config store: batch delete skipped, the file does not hold the object to delete")
+			continue
+		}
 		merged = withoutObject(&merged, ref.Kind, ref.Name)
 		removals = append(removals, path)
 	}
@@ -1213,7 +1443,7 @@ func (s *Store) ApplyBatch(ctx context.Context, upserts []model.Object, deletes 
 	if err := checkAdminEdge(merged, settings); err != nil {
 		return "", fmt.Errorf("batch validation failed: %w", err)
 	}
-	if err := checkDiscoveryRefs(refsOK, merged, settings); err != nil {
+	if err := checkSettingsRefs(refs, merged, settings, false); err != nil {
 		return "", fmt.Errorf("batch validation failed: %w", err)
 	}
 	if err := s.checkGeoAvailable(merged); err != nil {
@@ -1226,6 +1456,9 @@ func (s *Store) ApplyBatch(ctx context.Context, upserts []model.Object, deletes 
 		return "", fmt.Errorf("batch validation failed: %w", err)
 	}
 	if err := model.InvalidDomainsError(invalid, merged.InvalidDomains()); err != nil {
+		return "", fmt.Errorf("batch validation failed: %w", err)
+	}
+	if err := model.NewFieldIssuesError(issues, merged.FieldIssues()); err != nil {
 		return "", fmt.Errorf("batch validation failed: %w", err)
 	}
 	if err := merged.CheckNewErrorPageTemplates(storedPages); err != nil {
@@ -1264,6 +1497,9 @@ func (s *Store) ApplyBatch(ctx context.Context, upserts []model.Object, deletes 
 		snaps = append(snaps, snap)
 	}
 
+	if ctx, err = s.startWrite(ctx); err != nil {
+		return "", err
+	}
 	// Strays go before the writes, as in SaveBatch.
 	for _, path := range strays {
 		if err := removeFile(path); err != nil && !os.IsNotExist(err) {
@@ -1288,7 +1524,7 @@ func (s *Store) ApplyBatch(ctx context.Context, upserts []model.Object, deletes 
 	if message == "" {
 		message = "Apply configuration batch"
 	}
-	sha, err := s.git.CommitAll(ctx, message, author)
+	sha, err := s.commitLocked(ctx, message, author)
 	if err != nil {
 		restoreFiles(snaps)
 		return "", err
@@ -1425,6 +1661,11 @@ func (s *Store) Revert(ctx context.Context, hash string, author Author) (string,
 	if err != nil {
 		return "", err
 	}
+	// Checked while nothing has changed: undoing the failed restore of a hash
+	// that does not exist would discard uncommitted hand edits for a typo.
+	if err := s.git.HasCommit(ctx, hash); err != nil {
+		return "", fmt.Errorf("revert: no commit %q: %w", hash, err)
+	}
 
 	// The stored config before the tree changes, for the domain-key and
 	// compile checks below (a load error means there is no baseline).
@@ -1437,68 +1678,61 @@ func (s *Store) Revert(ctx context.Context, hash string, author Author) (string,
 	if err != nil {
 		return "", fmt.Errorf("revert: snapshot %v: %w", preservedOnRevert, err)
 	}
+	modes := s.treeModes()
+	if ctx, err = s.startWrite(ctx); err != nil {
+		return "", err
+	}
+	undo := func() { s.rollbackTree(ctx, head, preserved, modes) }
 
 	if err := s.git.RestoreTree(ctx, hash); err != nil {
+		undo()
 		return "", fmt.Errorf("revert: restore tree %q: %w", hash, err)
 	}
 	if err := s.writeDirs(preserved); err != nil {
-		if head != "" {
-			_ = s.git.RestoreTree(ctx, head)
-		}
+		undo()
 		return "", fmt.Errorf("revert: preserve %v: %w", preservedOnRevert, err)
 	}
 	restored, restoredSettings, err := s.loadLocked()
 	if err != nil {
 		// The restored state is invalid (e.g. schema drift): undo and report.
-		if head != "" {
-			_ = s.git.RestoreTree(ctx, head)
-		}
+		undo()
 		return "", fmt.Errorf("revert refused, config at %q does not validate: %w", hash, err)
 	}
 	if err := s.checkGeoAvailable(restored); err != nil {
 		// The target config would re-introduce a geo rule with no database to
 		// evaluate it: undo the tree change and refuse, committing nothing.
-		if head != "" {
-			_ = s.git.RestoreTree(ctx, head)
-		}
+		undo()
 		return "", fmt.Errorf("revert refused, config at %q: %w", hash, err)
 	}
 	// The target config may hold a host that claims the admin front door's
 	// hostname (or its reserved name), which the write paths refuse: refuse the
 	// revert the same way rather than committing a collision.
 	if err := checkAdminEdge(restored, restoredSettings); err != nil {
-		if head != "" {
-			_ = s.git.RestoreTree(ctx, head)
-		}
+		undo()
 		return "", fmt.Errorf("revert refused, config at %q: %w", hash, err)
 	}
 	// The write paths refuse a literal secret; a revert to a commit that
 	// carried one (from before the rule, or hand-edited) must not bring it
 	// back as live config.
 	if lits := append(model.LiteralSecrets(restored), model.LiteralSecrets(restoredSettings)...); len(lits) > 0 {
-		if head != "" {
-			_ = s.git.RestoreTree(ctx, head)
-		}
+		undo()
 		return "", fmt.Errorf("revert refused, config at %q holds literal secret(s): %v", hash, lits)
 	}
 	if err := s.checkRestoredLocked(restored, restoredSettings, cur, curSettings, curErr); err != nil {
-		if head != "" {
-			_ = s.git.RestoreTree(ctx, head)
-		}
+		undo()
 		return "", fmt.Errorf("revert refused, config at %q: %w", hash, err)
 	}
 
+	s.applyModes(modes, true)
 	short := hash
 	if len(short) > 12 {
 		short = short[:12]
 	}
-	sha, err := s.git.CommitAll(ctx, fmt.Sprintf("Revert config to %s", short), author)
+	sha, err := s.commitLocked(ctx, fmt.Sprintf("Revert config to %s", short), author)
 	if err != nil {
 		// Don't leave the restored-but-uncommitted tree behind: a later write's
 		// commit would silently sweep it in.
-		if head != "" {
-			_ = s.git.RestoreTree(ctx, head)
-		}
+		undo()
 		return "", fmt.Errorf("revert to %q: commit: %w", hash, err)
 	}
 	return sha, nil
@@ -1539,12 +1773,25 @@ func (s *Store) RevertObject(ctx context.Context, kind, name, hash string, autho
 	if err != nil {
 		return "", err
 	}
+	if err := s.git.HasCommit(ctx, hash); err != nil {
+		return "", fmt.Errorf("revert %s %q: no commit %q: %w", kind, name, hash, err)
+	}
 	cur, curSettings, curErr := s.loadLocked()
+	preserved, err := s.snapshotDirs(preservedOnRevert)
+	if err != nil {
+		return "", fmt.Errorf("revert: snapshot %v: %w", preservedOnRevert, err)
+	}
+	modes := s.treeModes()
+	if ctx, err = s.startWrite(ctx); err != nil {
+		return "", err
+	}
+	undo := func() { s.rollbackTree(ctx, head, preserved, modes) }
 
 	if err := s.git.RestorePath(ctx, hash, rel); err != nil {
-		if errors.Is(err, ErrPathNotInCommit) {
+		if errors.Is(err, ErrPathNotInCommit) { // git changed nothing
 			return "", fmt.Errorf("%s %q is not present at commit %s (a scoped revert cannot recreate a deletion): %w", kind, name, hash, err)
 		}
+		undo()
 		return "", fmt.Errorf("revert %s %q: restore %q from %q: %w", kind, name, rel, hash, err)
 	}
 
@@ -1552,47 +1799,36 @@ func (s *Store) RevertObject(ctx context.Context, kind, name, hash string, autho
 	if err != nil {
 		// The single-file restore left the whole config invalid (e.g. it references
 		// an object deleted since): undo the file change and refuse.
-		if head != "" {
-			_ = s.git.RestoreTree(ctx, head)
-		}
+		undo()
 		return "", fmt.Errorf("revert refused, config with %s %q at %q does not validate: %w", kind, name, hash, err)
 	}
 	if err := s.checkGeoAvailable(restored); err != nil {
-		if head != "" {
-			_ = s.git.RestoreTree(ctx, head)
-		}
+		undo()
 		return "", fmt.Errorf("revert refused, config at %q: %w", hash, err)
 	}
 	if err := checkAdminEdge(restored, restoredSettings); err != nil {
-		if head != "" {
-			_ = s.git.RestoreTree(ctx, head)
-		}
+		undo()
 		return "", fmt.Errorf("revert refused, config at %q: %w", hash, err)
 	}
 	if lits := append(model.LiteralSecrets(restored), model.LiteralSecrets(restoredSettings)...); len(lits) > 0 {
-		if head != "" {
-			_ = s.git.RestoreTree(ctx, head)
-		}
+		undo()
 		return "", fmt.Errorf("revert refused, config at %q holds literal secret(s): %v", hash, lits)
 	}
 	if err := s.checkRestoredLocked(restored, restoredSettings, cur, curSettings, curErr); err != nil {
-		if head != "" {
-			_ = s.git.RestoreTree(ctx, head)
-		}
+		undo()
 		return "", fmt.Errorf("revert refused, config with %s %q at %q: %w", kind, name, hash, err)
 	}
 
+	s.applyModes(modes, true)
 	short := hash
 	if len(short) > 12 {
 		short = short[:12]
 	}
-	sha, err := s.git.CommitAll(ctx, fmt.Sprintf("Revert %s/%s to %s", kind, name, short), author)
+	sha, err := s.commitLocked(ctx, fmt.Sprintf("Revert %s/%s to %s", kind, name, short), author)
 	if err != nil {
 		// Same as Revert: never leave the restored file uncommitted for a later
 		// write's commit to sweep in.
-		if head != "" {
-			_ = s.git.RestoreTree(ctx, head)
-		}
+		undo()
 		return "", fmt.Errorf("revert %s %q to %q: commit: %w", kind, name, hash, err)
 	}
 	return sha, nil
@@ -1627,35 +1863,23 @@ func (s *Store) saveSettingsLocked(ctx context.Context, settings model.Settings,
 	if err := settings.Validate(); err != nil {
 		return "", err
 	}
-	// Settings.Validate can only check the shape of the names the discovery block
-	// carries; whether they RESOLVE needs the rest of the config. A dangling
-	// certificate/upstreamGroup/middleware/accessList ref there is not a settings
-	// problem later - it is stamped onto every derived host and rejects the whole
-	// reconcile batch on every poll, dropping unrelated tenants' changes with it.
-	// Cross-check here so the error lands on this write.
 	cfg, curSettings, err := s.loadLocked()
 	if err != nil {
 		return "", err
 	}
-	if err := settings.IngressDiscovery.ValidateRefs(cfg); err != nil {
+	if err := settings.CheckAnnotationPrefixMigration(cfg); err != nil {
 		return "", err
 	}
-	// Same for the container reconciler's block, resolved so the profiles it
-	// inherits from ingressDiscovery are cross-checked too.
-	if err := settings.DockerDiscoveryResolved().ValidateRefs(cfg); err != nil {
-		return "", err
-	}
-	// And for the access lists the fleet path block list exempts: a name that
-	// does not resolve would exempt nobody.
-	if err := settings.ValidatePathBlockRefs(cfg); err != nil {
-		return "", err
-	}
-	// Same reasoning for adminAuth: Settings.Validate can only see that the
-	// provider list is non-empty. Whether each name resolves to an identity
-	// provider that renders an admin sign-in button needs the rest of the config,
-	// and with ssoOnly a name that does not is a total lockout (no local form, no
-	// buttons) recoverable only by editing git and redeploying.
-	if err := settings.AdminAuth.ValidateRefs(cfg); err != nil {
+	// Settings.Validate can only check the shape of the names settings carry;
+	// whether they RESOLVE needs the rest of the config. A dangling
+	// certificate/upstreamGroup/middleware/accessList ref in a discovery block is
+	// stamped onto every derived host and rejects the whole reconcile batch on
+	// every poll, dropping unrelated tenants' changes with it, and with the local
+	// form off a provider name that does not resolve can be a total lockout.
+	// Cross-check here so the error lands on this write. Like every other write,
+	// one that adds no error passes, so a stored bad state can be repaired in
+	// steps and does not block an unrelated setting.
+	if err := checkSettingsRefs(settingsRefErrors(cfg, curSettings), cfg, settings, true); err != nil {
 		return "", err
 	}
 	// Same again for the admin edge: its middlewares and access lists must
@@ -1673,6 +1897,9 @@ func (s *Store) saveSettingsLocked(ctx context.Context, settings model.Settings,
 	}
 	if err := settings.ErrorPages.CheckNewTemplates(&curSettings.ErrorPages); err != nil {
 		return "", fmt.Errorf("settings: %w", err)
+	}
+	if err := model.NewFieldIssuesError(curSettings.FieldIssues(), settings.FieldIssues()); err != nil {
+		return "", err
 	}
 	if err := s.checkCompilesLocked(cfg, settings, func() (model.Config, model.Settings, error) {
 		return cfg, curSettings, nil
@@ -1698,10 +1925,13 @@ func (s *Store) saveSettingsLocked(ctx context.Context, settings model.Settings,
 	if err != nil {
 		return "", err
 	}
+	if ctx, err = s.startWrite(ctx); err != nil {
+		return "", err
+	}
 	if err := writeYAML(s.dir, path, settings); err != nil {
 		return "", err
 	}
-	sha, err := s.git.CommitAll(ctx, "Settings: update", author)
+	sha, err := s.commitLocked(ctx, "Settings: update", author)
 	if err != nil {
 		restoreFiles([]fileState{snap})
 		return "", err
@@ -1774,10 +2004,17 @@ func (s *Store) SaveDNSLedger(ctx context.Context, l model.DNSLedger, author Aut
 	if l.SchemaVersion == 0 {
 		l.SchemaVersion = model.SchemaVersion
 	}
+	ctx, err := s.startWrite(ctx)
+	if err != nil {
+		return "", err
+	}
+	// Unlike every other write, a commit that fails leaves the file in place: the
+	// DNS records it lists already exist, a gpm that forgets it made them never
+	// removes them, and the next commit of any kind carries the file.
 	if err := writeYAML(s.dir, filepath.Join(s.dir, dnsLedgerFile), l); err != nil {
 		return "", err
 	}
-	return s.git.CommitAll(ctx, "DNS sync ledger: update", author)
+	return s.commitLocked(ctx, "DNS sync ledger: update", author)
 }
 
 // LoadAccessListSourceLedger reads the fetched access-list source sets, together
@@ -1844,10 +2081,23 @@ func (s *Store) SaveAccessListSourceLedger(ctx context.Context, l model.AccessLi
 	if l.SchemaVersion == 0 {
 		l.SchemaVersion = model.SchemaVersion
 	}
-	if err := writeYAML(s.dir, filepath.Join(s.dir, accessListSourcesFile), l); err != nil {
+	path := filepath.Join(s.dir, accessListSourcesFile)
+	snap, err := snapshotFile(s.dir, path)
+	if err != nil {
 		return "", err
 	}
-	return s.git.CommitAll(ctx, "Access-list source ledger: update", author)
+	if ctx, err = s.startWrite(ctx); err != nil {
+		return "", err
+	}
+	if err := writeYAML(s.dir, path, l); err != nil {
+		return "", err
+	}
+	sha, err := s.commitLocked(ctx, "Access-list source ledger: update", author)
+	if err != nil {
+		restoreFiles([]fileState{snap})
+		return "", err
+	}
+	return sha, nil
 }
 
 // loadDir reads every object file in root/sub and, alongside them, the set of
@@ -2025,6 +2275,20 @@ func (s *Store) batchStraysLocked(objs []model.Object) ([]string, error) {
 	return all, nil
 }
 
+// checkFileHolds refuses a removal of the object file at path when it holds an
+// object of another name (see ErrFileMismatch). Callers hold s.mu.
+func (s *Store) checkFileHolds(path, name string) error {
+	var meta model.ObjectMeta
+	if err := readYAML(s.dir, path, &meta); err != nil {
+		return err
+	}
+	if meta.Name == name {
+		return nil
+	}
+	file := filepath.Base(filepath.Dir(path)) + "/" + filepath.Base(path)
+	return fmt.Errorf("%s: %w: it holds %q, not %q; rename the file in the config repo to match the object it holds, then retry", file, ErrFileMismatch, meta.Name, name)
+}
+
 // errFileOccupied refuses a write whose file is held by another object (a file
 // whose object name differs from its file name): writing would replace that
 // object without a trace. Saving the other object first moves it to its own
@@ -2087,10 +2351,11 @@ func unknownKeysWarning(path string, keys []string) string {
 }
 
 // snapshotDirs reads every regular file directly under each named config
-// subdirectory into memory, keyed by "<sub>/<file>". A missing directory is not
-// an error - it just contributes nothing. Callers hold s.mu.
-func (s *Store) snapshotDirs(subs []string) (map[string][]byte, error) {
-	out := map[string][]byte{}
+// subdirectory into memory, with its permissions, keyed by "<sub>/<file>". A
+// missing directory is not an error - it just contributes nothing. Callers hold
+// s.mu.
+func (s *Store) snapshotDirs(subs []string) (map[string]fileState, error) {
+	out := map[string]fileState{}
 	for _, sub := range subs {
 		entries, err := os.ReadDir(filepath.Join(s.dir, sub))
 		if err != nil {
@@ -2103,21 +2368,104 @@ func (s *Store) snapshotDirs(subs []string) (map[string][]byte, error) {
 			if e.IsDir() {
 				continue
 			}
-			b, err := readInDir(s.dir, filepath.Join(s.dir, sub, e.Name()))
+			f, err := snapshotFile(s.dir, filepath.Join(s.dir, sub, e.Name()))
 			if err != nil {
 				return nil, fmt.Errorf("%s/%s: %w", sub, e.Name(), err)
 			}
-			out[sub+"/"+e.Name()] = b
+			if f.exists {
+				out[sub+"/"+e.Name()] = f
+			}
 		}
 	}
 	return out, nil
+}
+
+// treeModes records the permission bits of every file and directory in the
+// config tree, by absolute path. Git stores no more than the executable bit and
+// writes files with the process umask, so a revert or restore needs them to put
+// a tree back (or carry a file over) without making it readable to more users.
+// Callers hold s.mu.
+func (s *Store) treeModes() map[string]os.FileMode {
+	modes := map[string]os.FileMode{}
+	_ = filepath.WalkDir(s.dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil // unreadable: nothing recorded, nothing put back
+		}
+		if d.IsDir() && d.Name() == ".git" {
+			return fs.SkipDir
+		}
+		if d.IsDir() || d.Type().IsRegular() {
+			if fi, err := d.Info(); err == nil {
+				modes[path] = fi.Mode().Perm()
+			}
+		}
+		return nil
+	})
+	return modes
+}
+
+// applyModes puts every recorded path that is still there back to its
+// permissions. With narrowNew, a config file or kind directory the tree change
+// created gets the mode gpm gives a new one instead of what the umask left. A link, and a path
+// that now leads outside the config dir, is left alone. Callers hold s.mu.
+func (s *Store) applyModes(modes map[string]os.FileMode, narrowNew bool) {
+	set := func(path string, mode os.FileMode) {
+		fi, err := os.Lstat(path)
+		if err != nil || fi.Mode()&os.ModeSymlink != 0 || fi.Mode().Perm() == mode {
+			return
+		}
+		if _, err := resolveInDir(s.dir, path); err != nil {
+			return
+		}
+		if err := os.Chmod(path, mode); err != nil {
+			log.Error().Err(err).Str("path", path).Msg("config store: could not restore the permissions of a config file")
+		}
+	}
+	for path, mode := range modes {
+		set(path, mode)
+	}
+	if !narrowNew {
+		return
+	}
+	for _, sub := range kindDir {
+		path := filepath.Join(s.dir, sub)
+		if _, known := modes[path]; !known {
+			set(path, 0o750)
+		}
+	}
+	for _, rel := range append(s.configFiles(), dnsLedgerFile, accessListSourcesFile) {
+		path := filepath.Join(s.dir, filepath.FromSlash(rel))
+		if _, known := modes[path]; !known {
+			set(path, 0o640)
+		}
+	}
+}
+
+// rollbackTree undoes a revert or restore that was refused or failed: tree and
+// index go back to HEAD, the preserved files (snapshotDirs) are written back,
+// and every file gets the permissions it had (treeModes). HEAD is resolved by
+// git at that moment, so the tree matches it whatever happened before. Best
+// effort, so it reports rather than returns. head is the commit before the
+// operation, "" when there was none. ctx comes from startWrite. Callers hold
+// s.mu.
+func (s *Store) rollbackTree(ctx context.Context, head string, preserved map[string]fileState, modes map[string]os.FileMode) {
+	if head == "" {
+		return
+	}
+	if err := s.git.RestoreTree(ctx, "HEAD"); err != nil {
+		log.Error().Err(err).Msg("config store: could not roll the working tree back; it may hold uncommitted changes")
+	}
+	if err := s.writeDirs(preserved); err != nil {
+		log.Error().Err(err).Strs("dirs", preservedOnRevert).Msg("config store: could not write the preserved files back")
+	}
+	s.applyModes(modes, false)
 }
 
 // writeDirs makes each snapshotted subdirectory contain exactly the files the
 // snapshot holds: files added by the intervening tree change are removed, so a
 // token deleted since the revert target stays deleted rather than coming back.
 // Callers hold s.mu.
-func (s *Store) writeDirs(files map[string][]byte) error {
+func (s *Store) writeDirs(files map[string]fileState) error {
 	for _, sub := range preservedOnRevert {
 		full := filepath.Join(s.dir, sub)
 		if err := os.MkdirAll(full, 0o750); err != nil {
@@ -2144,13 +2492,24 @@ func (s *Store) writeDirs(files map[string][]byte) error {
 			}
 		}
 	}
-	for rel, b := range files {
+	for rel, f := range files {
 		dst := filepath.Join(s.dir, filepath.FromSlash(rel))
 		// os.WriteFile follows a link the tree change left at dst.
 		if _, err := resolveInDir(s.dir, dst); err != nil && !os.IsNotExist(err) {
 			return fmt.Errorf("%s: %w", rel, err)
 		}
-		if err := os.WriteFile(dst, b, 0o640); err != nil {
+		if fi, err := os.Lstat(dst); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+			// A link inside the config dir stays a link; its file gets the content.
+			if err := os.WriteFile(dst, f.data, 0o640); err != nil {
+				return err
+			}
+			continue
+		}
+		mode := f.mode
+		if f.link != "" {
+			mode = 0o640 // the snapshot was of a link, whose own mode means nothing
+		}
+		if err := replaceFile(dst, f.data, mode); err != nil {
 			return err
 		}
 	}
@@ -2182,21 +2541,5 @@ func writeYAML(root, path string, v any) error {
 		return fmt.Errorf("%s: %w", filepath.Base(filepath.Dir(path)), err)
 	}
 	path = filepath.Join(dir, filepath.Base(path))
-	tmp, err := os.CreateTemp(dir, ".tmp-*")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
-	if _, err := tmp.Write(b); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Chmod(tmpName, 0o640); err != nil {
-		return err
-	}
-	return os.Rename(tmpName, path)
+	return replaceFile(path, b, 0o640)
 }

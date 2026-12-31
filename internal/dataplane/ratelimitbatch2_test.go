@@ -5,10 +5,13 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/netip"
+	"path/filepath"
 	"sync"
 	"testing"
 
+	"github.com/Rake-Pro/go-proxy-manager/internal/geoip"
 	"github.com/Rake-Pro/go-proxy-manager/internal/model"
 )
 
@@ -130,6 +133,12 @@ func checkExempt(t *testing.T, al model.AccessList, exempt func(net.IP) bool, le
 }
 
 func TestRateLimitExemptionFirstMatch(t *testing.T) {
+	geo, err := geoip.Open(filepath.Join("..", "geoip", "testdata", "GeoIP2-Country-Test.mmdb"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = geo.Close() })
+	withGeoDB(t, geo) // a list with geo rules exempts nobody without a database
 	installRawSources(t, map[string][]string{
 		model.AccessListSourceKey("feeds", "blocked"): {"203.0.113.0/25", "2001:db8:bad::/48"},
 		model.AccessListSourceKey("feeds", "probes"):  {"198.51.100.0/24"},
@@ -189,6 +198,73 @@ func TestRateLimitExemptionFirstMatch(t *testing.T) {
 			for _, s := range tc.not {
 				checkExempt(t, tc.al, exempt, legacy, s, false)
 			}
+		})
+	}
+}
+
+// TestListExemptionAgreesWithGeoVerdict: whoever an "@<list>" entry exempts is a
+// client the list itself admits, for every geo shape, with a GeoIP database and
+// without one, through the rate limit and the path block alike. Without a
+// database a list with geo rules denies everyone, allow rules included, so it
+// exempts nobody; the check is live, on the same compiled handlers.
+func TestListExemptionAgreesWithGeoVerdict(t *testing.T) {
+	const (
+		ruleClient = "216.160.83.56" // US in the test database, inside the allow rule
+		ruleGB     = "81.2.69.142"   // GB, inside the allow rule
+		geoGB      = "81.2.69.160"   // GB, matched by no rule
+		unknown    = "192.0.2.1"     // in no country, matched by no rule
+	)
+	rules := []model.IPRule{{Action: model.ActionAllow, CIDR: "216.160.83.56/29"}, {Action: model.ActionAllow, CIDR: ruleGB}}
+	for _, tc := range []struct {
+		name string
+		geo  *model.AccessListGeo
+	}{
+		{"no geo rules", nil},
+		{"countryDeny", &model.AccessListGeo{CountryDeny: []string{"GB"}}},
+		{"countryDeny, unknown denied", &model.AccessListGeo{CountryDeny: []string{"GB"}, OnUnknown: model.ActionDeny}},
+		{"countryDeny, unknown allowed", &model.AccessListGeo{CountryDeny: []string{"GB"}, OnUnknown: model.ActionAllow}},
+		{"countryAllow", &model.AccessListGeo{CountryAllow: []string{"US"}}},
+		{"countryAllow, unknown allowed", &model.AccessListGeo{CountryAllow: []string{"US"}, OnUnknown: model.ActionAllow}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := &geoip.Resolver{} // no database until Reload below
+			withGeoDB(t, res)
+			al := model.AccessList{ObjectMeta: model.ObjectMeta{Name: "l"}, DefaultAction: model.ActionAllow, Rules: rules, Geo: tc.geo}
+			reg := buildRegistry(model.Config{AccessLists: []model.AccessList{al}})
+			gate := compileAccessList(al)
+			rl := model.RateLimitMiddleware{RequestsPerSecond: 0.001, Burst: 1, AllowFrom: []string{"@l"}}
+			limited := rateLimitHandlerWith(newRateLimiter(rl), rl, peerIP, "", nil, okHandler(), reg.rateLimitExemption)
+			blocked := pathBlockHandler(reg.pathBlockFor("fleet", model.PathBlockMiddleware{Names: []string{".env"}, AllowFrom: []string{"@l"}}), peerIP, "", nil, okHandler())
+			check := func(loaded bool) {
+				t.Helper()
+				for _, client := range []string{ruleClient, ruleGB, geoGB, unknown} {
+					req := func(h http.Handler) int {
+						r := httptest.NewRequest("GET", "http://app.example.com/.env", nil)
+						r.RemoteAddr = net.JoinHostPort(client, "4000")
+						rec := httptest.NewRecorder()
+						h.ServeHTTP(rec, r)
+						return rec.Code
+					}
+					inRule := client == ruleClient || client == ruleGB
+					want := inRule && (loaded || tc.geo == nil)
+					if want && !gate.ipAllowed(net.ParseIP(client), reg.geoCountry, reg.geoLoaded) {
+						t.Fatalf("%s (database %v): the list itself denies a client the test expects to be exempt", client, loaded)
+					}
+					req(limited) // spends the one token a client that is not exempt has
+					if got := req(limited) == http.StatusOK; got != want {
+						t.Errorf("%s (database %v): rate limit exempt = %v, want %v", client, loaded, got, want)
+					}
+					if got := req(blocked) == http.StatusOK; got != want {
+						t.Errorf("%s (database %v): path block exempt = %v, want %v", client, loaded, got, want)
+					}
+				}
+			}
+			check(false)
+			if err := res.Reload(filepath.Join("..", "geoip", "testdata", "GeoIP2-Country-Test.mmdb")); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = res.Close() })
+			check(true)
 		})
 	}
 }

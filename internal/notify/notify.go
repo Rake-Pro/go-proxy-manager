@@ -345,7 +345,7 @@ func buildRequest(ctx context.Context, t model.NotificationTarget, ev Event) (*h
 func buildNtfyRequest(ctx context.Context, t model.NotificationTarget, ev Event) (*http.Request, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, t.URL, strings.NewReader(ev.Body))
 	if err != nil {
-		return nil, fmt.Errorf("build request: %w", err)
+		return nil, fmt.Errorf("build request: %w", model.RedactURLError(err))
 	}
 	req.Header.Set("Content-Type", "text/plain; charset=utf-8")
 	if ev.Title != "" {
@@ -432,7 +432,7 @@ func buildDiscordRequest(ctx context.Context, t model.NotificationTarget, ev Eve
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, t.URL, bytes.NewReader(body))
 	if err != nil {
-		return nil, fmt.Errorf("build request: %w", err)
+		return nil, fmt.Errorf("build request: %w", model.RedactURLError(err))
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "go-proxy-manager-notify")
@@ -478,7 +478,7 @@ func buildGenericRequest(ctx context.Context, t model.NotificationTarget, ev Eve
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, t.URL, bytes.NewReader(body))
 	if err != nil {
-		return nil, fmt.Errorf("build request: %w", err)
+		return nil, fmt.Errorf("build request: %w", model.RedactURLError(err))
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "go-proxy-manager-notify")

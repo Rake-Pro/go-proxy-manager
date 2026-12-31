@@ -77,6 +77,10 @@ func TestSettingsSaveSendsEveryFlatTemplateField(t *testing.T) {
 		// reconcile pushes that onto every derived host.
 		"stripResponseHeaders: arr(idt.stripResponseHeaders).length ? idt.stripResponseHeaders : undefined,",
 		"securityHeaders: Object.keys(idt.securityHeaders || {}).length ? idt.securityHeaders : undefined,",
+		// accessLog is a nested object, laid over the loaded one.
+		"$('#set-id-redact')",
+		"const idAccessLog = accessLogValue(idRedactCtl, $('#set-id-redact'), idt.accessLog);",
+		"accessLog: idAccessLog,",
 		// each named profile row
 		"switchHtml('pf-robots-' + i",
 		"robotsNoIndex: isOn('pf-robots-' + uid)",
@@ -86,6 +90,8 @@ func TestSettingsSaveSendsEveryFlatTemplateField(t *testing.T) {
 		"accessListsMode: alModeValue($('#pf-alm-' + uid), (row._orig || {}).accessListsMode),",
 		"stripResponseHeaders: arr((row._orig || {}).stripResponseHeaders).length ? (row._orig || {}).stripResponseHeaders : undefined,",
 		"securityHeaders: Object.keys((row._orig || {}).securityHeaders || {}).length ? (row._orig || {}).securityHeaders : undefined,",
+		"const pfLog = accessLogValue(row._redact, row.querySelector('.pf-redact'), (row._orig || {}).accessLog);",
+		"accessLog: pfLog,",
 	} {
 		if !strings.Contains(js, want) {
 			t.Fatalf("app.js no longer round-trips a discovery template field (%q not found); a settings save now clears it", want)
@@ -707,6 +713,10 @@ func TestIntegrationsSaveMergesDockerTemplate(t *testing.T) {
 		"tags: dkrTagCtl.get()",
 		"stripResponseHeaders: arr(ddt.stripResponseHeaders).length ? ddt.stripResponseHeaders : undefined,",
 		"securityHeaders: Object.keys(ddt.securityHeaders || {}).length ? ddt.securityHeaders : undefined,",
+		"const dkrAccessLog = accessLogValue(dkrRedactCtl, $('#set-dkr-redact'), ddt.accessLog);",
+		"accessLog: dkrAccessLog,",
+		"const dpfLog = accessLogValue(row._redact, row.querySelector('.dpf-redact'), (row._orig || {}).accessLog);",
+		"accessLog: dpfLog,",
 		// each named docker profile row
 		"switchHtml('dpf-robots-' + i",
 		"robotsNoIndex: isOn('dpf-robots-' + uid)",

@@ -293,7 +293,7 @@ func TestValidateResolvedOutboundURL(t *testing.T) {
 	}{
 		{"htps://hookusr:pa55@hook.example.com/dns?token=S3CRET",
 			"f: is not an http or https URL (the value is not shown, it may hold a credential)",
-			`f: must be an http or https URL, got "htps://hookusr:pa55@hook.example.com/dns?token=S3CRET"`},
+			`f: must be an http or https URL, got "(redacted URL)"`},
 		{"http://hookusr:pa55@127.0.0.1:9000/dns?token=S3CRET",
 			`f: points at a loopback address; set config.allowInsecureLocal: "true" if the service really runs beside gpm`,
 			`f: points at the loopback address 127.0.0.1; set config.allowInsecureLocal: "true" if the service really runs beside gpm`},

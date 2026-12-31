@@ -131,7 +131,7 @@ func (p ariPass) directory(ctx context.Context, spec *model.ACMESpec) *ariDirect
 	if !sameOrigin(endpoint, dirURL) {
 		// The poll is unauthenticated, but it would still send gpm to a host
 		// the operator did not configure.
-		log.Warn().Str("directory", dirURL).Str("renewalInfo", endpoint).
+		log.Warn().Str("directory", model.RedactURL(dirURL)).Str("renewalInfo", model.RedactURL(endpoint)).
 			Msg("acme: the directory's renewalInfo URL is on another scheme or host than the directory; renewal information is not used")
 		return d
 	}
@@ -144,11 +144,11 @@ func (p ariPass) directory(ctx context.Context, spec *model.ACMESpec) *ariDirect
 func fetchRenewalInfoURL(ctx context.Context, client *http.Client, dirURL string) (string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, dirURL, nil)
 	if err != nil {
-		return "", err
+		return "", model.RedactURLError(err)
 	}
 	res, err := client.Do(req)
 	if err != nil {
-		return "", err
+		return "", model.RedactURLError(err)
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
@@ -233,11 +233,11 @@ func (m *Manager) pollARI(ctx context.Context, pass ariPass, cert model.Certific
 func pollRenewalInfo(ctx context.Context, client *http.Client, endpoint, certID string, prev ARIState, leaf *x509.Certificate, now time.Time) (ARIState, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSuffix(endpoint, "/")+"/"+certID, nil)
 	if err != nil {
-		return ARIState{}, err
+		return ARIState{}, model.RedactURLError(err)
 	}
 	res, err := client.Do(req)
 	if err != nil {
-		return ARIState{}, ariTransportError{err}
+		return ARIState{}, ariTransportError{model.RedactURLError(err)}
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {

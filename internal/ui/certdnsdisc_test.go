@@ -42,8 +42,9 @@ func TestCertEditorSendsProfileAndCABundle(t *testing.T) {
 	requireAll(t, "certificate editor render", js,
 		`id="ct-profile" data-hint="certificate.acme.profile" data-path="acme.profile" value="${esc(acme.profile || '')}"`,
 		`<textarea class="field mono" id="ct-cabundle" data-hint="certificate.acme.caBundle" data-path="acme.caBundle"`,
-		// Set as a property: markup between the tags loses a leading newline.
-		"$('#ct-cabundle').value = acme.caBundle || '';",
+		// Filled by the masking helper, as a property: markup between the tags
+		// loses a leading newline.
+		"const bundleCtl = wirePemField($('#ct-cabundle'), acme.caBundle, { label: 'CA bundle' });",
 	)
 	save := jsRegion(t, js, "$('#ct-save').addEventListener('click', async () => {", "const r = await api('/api/certificates/'")
 	requireAll(t, "certificate save", save,
@@ -51,7 +52,7 @@ func TestCertEditorSendsProfileAndCABundle(t *testing.T) {
 		"if (prof) {",
 		"if (!ACME_PROFILE_RE.test(prof)) {",
 		"a.profile = prof;",
-		"const cab = caBundleValue($('#ct-cabundle').value, acme.caBundle);",
+		"const cab = caBundleValue(bundleCtl.text(), acme.caBundle);",
 		"if (cab) {",
 		"if (n > ACME_CA_BUNDLE_MAX_BYTES) {",
 		"a.caBundle = cab;",
@@ -62,7 +63,8 @@ func TestCertEditorSendsProfileAndCABundle(t *testing.T) {
 			t.Errorf("the certificate save writes %q unconditionally; a blank field must be omitted", bad)
 		}
 	}
-	// caBundle is not a secret: no *** check, no masking.
+	// caBundle is not a secret: no *** check. (Hiding it on screen until asked
+	// for is a separate mechanism, see certmask_test.go.)
 	if strings.Contains(save, "cab === '***'") {
 		t.Error("the certificate save treats acme.caBundle as a masked secret; it is returned as written")
 	}
@@ -220,11 +222,11 @@ func TestDiscoverySavesTrustedProxies(t *testing.T) {
 		{"ingress template", "const idTp = idTpCtl.get();", "const profiles = Object.create(null);",
 			"if (idTp === null) return;", "trustedProxies: idTp,"},
 		{"ingress profiles", "$$('#set-id-profiles .id-profile').forEach((row) => {", "if (Object.keys(profiles).length)",
-			"const tp = row._tp.get();\n      if (tp === null) { pfTpBad = true; return; }", "trustedProxies: tp,"},
+			"const tp = row._tp.get();\n      if (tp === null) { pfBad = true; return; }", "trustedProxies: tp,"},
 		{"docker template", "const dkrTp = dkrTpCtl.get();", "const dkrProfiles = Object.create(null);",
 			"if (dkrTp === null) return;", "trustedProxies: dkrTp,"},
 		{"docker profiles", "$$('#set-dkr-profiles .dkr-profile').forEach((row) => {", "if (Object.keys(dkrProfiles).length)",
-			"const tp = row._tp.get();\n      if (tp === null) { dpfTpBad = true; return; }", "trustedProxies: tp,"},
+			"const tp = row._tp.get();\n      if (tp === null) { dpfBad = true; return; }", "trustedProxies: tp,"},
 	}
 	for _, s := range sites {
 		region := jsRegion(t, save, s.start, s.end)
@@ -239,7 +241,7 @@ func TestDiscoverySavesTrustedProxies(t *testing.T) {
 		}
 	}
 	// An invalid list in a profile row stops the whole save.
-	requireAll(t, "profile validation", save, "if (pfTpBad) return;", "if (dpfTpBad) return;")
+	requireAll(t, "profile validation", save, "if (pfBad) return;", "if (dpfBad) return;")
 
 	// The three states, both ways.
 	mode := jsRegion(t, js, "function tpTemplateMode(v) {", "\n}")

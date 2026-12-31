@@ -354,7 +354,7 @@ func (a AccessList) Validate() error {
 		sources[src.Name] = true
 		u, err := url.Parse(src.URL)
 		if err != nil || u.Scheme != "https" || u.Host == "" {
-			return fmt.Errorf("access list %q: sources: source %q url must be an absolute https URL, got %q", a.Name, src.Name, src.URL)
+			return fmt.Errorf("access list %q: sources: source %q url must be an absolute https URL, got %q", a.Name, src.Name, RedactURL(src.URL))
 		}
 		if src.Interval != "" {
 			d, err := time.ParseDuration(src.Interval)

@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/Rake-Pro/go-proxy-manager/internal/model"
 	"github.com/rs/zerolog/log"
@@ -212,22 +213,58 @@ func warnLegacyClientIPTrust(cfg model.Config) {
 // target host trusts, regardless of which IdP (if any) is configured - closing
 // the gap where a client forges a header an active provider does not reference
 // (e.g. Remote-User while only X-authentik-* is configured). X-Forwarded-{For,
-// Host,Proto} are deliberately absent: gpm sets those itself.
+// Host,Proto} are deliberately absent: gpm sets those itself. The complete list
+// is documented in docs/concepts/request-pipeline.md; settings.stripIdentityHeaders
+// adds names to it (see SetStripIdentityHeaders).
 var baselineIdentityHeaders = []string{
 	"Remote-User", "Remote-Groups", "Remote-Name", "Remote-Email",
 	"X-Forwarded-User", "X-Forwarded-Email", "X-Forwarded-Groups",
 	"X-Forwarded-Preferred-Username",
 	"X-User", "X-Email", "X-Groups",
 	"X-Webauth-User", "X-Webauth-Email", "X-Webauth-Name", "X-Webauth-Groups",
+	"X-Remote-User", "X-Remote-Groups", "X-Authenticated-User", "X-Auth-User",
+	"X-Proxy-User", "X-Forwarded-Login", "X-Grafana-User",
+	"X-Ms-Client-Principal-Name", "X-Goog-Authenticated-User-Email",
+	"Cf-Access-Authenticated-User-Email",
 	// mTLS client-certificate passthrough (see TLSSettings.ClientAuth.
 	// IdentityHeaders). Listed unconditionally, exactly like the IdP headers
 	// above: a client must never be able to assert a certificate identity to a
 	// backend, whether or not the target host enables passthrough. A host that
 	// overrides the subject header name adds that name to its own strip set.
 	model.DefaultClientCertSubjectHeader,
-	model.ClientCertSANHeader,
+	// Canonical, because isIdentityHeaderName compares by equality ("-SAN" is
+	// not what a received header is keyed by).
+	textproto.CanonicalMIMEHeaderKey(model.ClientCertSANHeader),
 	model.ClientCertSerialHeader,
 	model.ClientCertFingerprintHeader,
+}
+
+// globalStripIdentityHeaders holds the compiled settings.stripIdentityHeaders
+// list, read when a router build composes each host's strip set.
+var globalStripIdentityHeaders atomic.Pointer[[]string]
+
+// SetStripIdentityHeaders installs settings.stripIdentityHeaders: more names
+// treated like baselineIdentityHeaders on every proxy host. Like the other
+// settings-level defaults it takes effect at the next router build. Names are
+// kept in the canonical hyphen form (stripUnderscoreSpellings covers the
+// underscore ones), and one validation refuses is dropped here as well.
+func SetStripIdentityHeaders(names []string) {
+	var out []string
+	for _, n := range names {
+		k := textproto.CanonicalMIMEHeaderKey(strings.ReplaceAll(n, "_", "-"))
+		if k == "" || model.StripIdentityHeaderRefused(k) || slices.Contains(out, k) {
+			continue
+		}
+		out = append(out, k)
+	}
+	globalStripIdentityHeaders.Store(&out)
+}
+
+func currentStripIdentityHeaders() []string {
+	if p := globalStripIdentityHeaders.Load(); p != nil {
+		return *p
+	}
+	return nil
 }
 
 // baselineOverrideHeaders are request headers that ask a backend (or a proxy

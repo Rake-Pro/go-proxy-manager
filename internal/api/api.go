@@ -419,24 +419,58 @@ func (d Deps) guardACMEDestination(r *http.Request, cfg model.Config, obj model.
 	return obj, nil, fmt.Errorf("%w: acme.directoryURL, acme.eab and acme.caBundle may only be set or changed by an admin", errAdminRequired)
 }
 
-// redactSettingsURLs returns a copy of settings with the path and query of
-// every webhook and notification target URL replaced, for a caller without the
-// admin scope. The slices are copied so the loaded settings are untouched.
-func redactSettingsURLs(s model.Settings) model.Settings {
-	redact := func(raw string) string {
-		if raw == "" {
-			return raw
-		}
-		if u, err := url.Parse(raw); err == nil && u.Host != "" {
-			return u.Scheme + "://" + u.Host + "/(redacted)"
-		}
-		return "(redacted)"
+// redactTargetURL reduces a webhook or notification target URL to scheme and
+// host for a caller without the admin scope: the rest is the credential. A value
+// whose host is not certain (a placeholder, or a password that moves the end of
+// the authority) shows nothing at all.
+func redactTargetURL(raw string) string {
+	if raw == "" {
+		return ""
 	}
+	if host, ok := model.URLHost(raw); ok {
+		if u, err := url.Parse(strings.TrimSpace(raw)); err == nil {
+			return u.Scheme + "://" + host + "/(redacted)"
+		}
+	}
+	return "(redacted)"
+}
+
+// redactURLLogin returns the URL of a service gpm talks to as it is, unless it
+// carries user info or its host is not certain: then only what model.RedactURL
+// allows is shown.
+func redactURLLogin(raw string) string {
+	if _, ok := model.URLHost(raw); raw == "" || ok && !model.HasURLUserInfo(raw) {
+		return raw
+	}
+	return model.RedactURL(raw)
+}
+
+// hideDockerLogin removes a login from the endpoint a Docker discovery status
+// names. A socket path is not a URL and stays.
+func hideDockerLogin(v any) any {
+	st, ok := v.(docker.Status)
+	if ok && !strings.HasPrefix(st.Endpoint, "/") {
+		st.Endpoint = redactURLLogin(st.Endpoint)
+		return st
+	}
+	return v
+}
+
+// redactSettingsURLs returns a copy of settings for a caller without the admin
+// scope: every webhook and notification target URL is reduced to scheme and
+// host, and the other service URLs lose a login. Only an admin can write
+// settings, so nobody writes a redacted value back. The slices are copied so the
+// loaded settings are untouched.
+func redactSettingsURLs(s model.Settings) model.Settings {
+	s.DNSSync.Pihole.URL = redactURLLogin(s.DNSSync.Pihole.URL)
+	s.IngressDiscovery.APIURL = redactURLLogin(s.IngressDiscovery.APIURL)
+	s.DockerDiscovery.Host = redactURLLogin(s.DockerDiscovery.Host)
+	s.ExternalBaseURL = redactURLLogin(s.ExternalBaseURL)
 	if len(s.Webhooks) > 0 {
 		whs := make([]model.WebhookConfig, len(s.Webhooks))
 		copy(whs, s.Webhooks)
 		for i := range whs {
-			whs[i].URL = redact(whs[i].URL)
+			whs[i].URL = redactTargetURL(whs[i].URL)
 		}
 		s.Webhooks = whs
 	}
@@ -444,7 +478,7 @@ func redactSettingsURLs(s model.Settings) model.Settings {
 		ts := make([]model.NotificationTarget, len(s.Notifications.Targets))
 		copy(ts, s.Notifications.Targets)
 		for i := range ts {
-			ts[i].URL = redact(ts[i].URL)
+			ts[i].URL = redactTargetURL(ts[i].URL)
 		}
 		s.Notifications.Targets = ts
 	}
@@ -977,7 +1011,7 @@ func New(d Deps) http.Handler {
 			return
 		}
 		if d.DockerDiscoveryStatus != nil {
-			writeJSON(w, http.StatusOK, d.DockerDiscoveryStatus())
+			writeJSON(w, http.StatusOK, hideDockerLogin(d.DockerDiscoveryStatus()))
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"status": "reconciled"})
@@ -987,7 +1021,7 @@ func New(d Deps) http.Handler {
 			writeErr(w, http.StatusNotImplemented, fmt.Errorf("docker discovery is not wired"))
 			return
 		}
-		writeJSON(w, http.StatusOK, d.DockerDiscoveryStatus())
+		writeJSON(w, http.StatusOK, hideDockerLogin(d.DockerDiscoveryStatus()))
 	}))
 	// Dry run, mirroring GET /ingress-discovery/plan exactly.
 	mux.HandleFunc("GET /docker-discovery/plan", d.scoped("docker-discovery:read", func(w http.ResponseWriter, r *http.Request) {
@@ -1260,6 +1294,13 @@ func New(d Deps) http.Handler {
 		var settings model.Settings
 		if err := json.Unmarshal(body, &settings); err != nil {
 			writeErr(w, http.StatusBadRequest, decodeError(err))
+			return
+		}
+		// The write replaces the whole object, so a key that would be dropped is
+		// a setting the caller believes is in force (a misspelled one, or an auth
+		// block a discovery template does not have).
+		if err := unknownFieldsError(model.UnknownJSONKeys(body, &settings)); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
 			return
 		}
 		// Discovery templates may carry inline basic auth, read back with the
@@ -1659,6 +1700,9 @@ func register[T model.Object](mux *http.ServeMux, d Deps, plural string, res res
 		// validated, so a crafted path would read outside the store.
 		resp := parseResponse{Name: name, Object: obj, Valid: true}
 		if err := obj.Validate(); err != nil {
+			resp.Valid, resp.Error = false, err.Error()
+		} else if err := model.CheckNewObject(obj); err != nil {
+			// What the store refuses only when a write adds it.
 			resp.Valid, resp.Error = false, err.Error()
 		}
 		// Verbatim: the reply is the caller's own document, and the wizard
@@ -2071,12 +2115,13 @@ func mergeExtra(obj any, extra map[string]any) (map[string]any, error) {
 }
 
 // deleteStatus maps a store.Delete error to an HTTP status: 404 when the object
-// is absent, 409 when the delete is refused to avoid dangling references.
+// is absent, 409 when the delete is refused to avoid dangling references or
+// because the object's file holds another object.
 func deleteStatus(err error) int {
 	switch {
 	case errors.Is(err, store.ErrNotFound):
 		return http.StatusNotFound
-	case errors.Is(err, store.ErrDanglingRef):
+	case errors.Is(err, store.ErrDanglingRef), errors.Is(err, store.ErrFileMismatch):
 		return http.StatusConflict
 	default:
 		return http.StatusInternalServerError

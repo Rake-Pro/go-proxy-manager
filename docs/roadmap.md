@@ -27,7 +27,6 @@ table below is the themes, the issues carry the detail and the state.
 | MPTCP | Out of scope for now |
 | Anubis | Out of scope for now |
 | Scheduled maintenance windows | A window opens and closes when an operator flips the switch; a deploy pipeline does the rest with two API calls. A scheduler is a whole subsystem (timezones, overlap, hand-flips inside a window) |
-| Guard path folding (`pathMatch`) | Guard trigger `paths` stay byte-exact; a backend that folds case or trailing slashes is covered by an access list or by the backend itself, see [GuardTrigger](reference/config/middleware.md#guardtrigger-guardtriggers) |
 | `healthCheck.path` prefixed with a member's `upstream.path` | The probe path is configured in full on purpose |
 | Per-host ACME for discovered names outside the wildcard | Rate-limit budget on an externally driven object set, and permanent CT disclosure of internal service names |
 | Watch-based Ingress discovery | A full-state poll self-heals from a missed event; a watch means resourceVersion tracking and reconnect loops for convergence that is not latency-critical |

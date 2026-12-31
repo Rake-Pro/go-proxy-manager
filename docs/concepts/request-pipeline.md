@@ -41,8 +41,8 @@ The order decides which gate answers first (its refusal or sign-in redirect is
 what the client sees).
 
 An interactive gate (`oidc`, `auth-request`) has pass-through paths it serves
-itself: the `auth-request` outpost `pathPrefix` and the OIDC callback
-`/__gpm/oidc/callback`. A request on one of them is handled like this:
+itself: the `auth-request` outpost `pathPrefix`, and for `oidc` the callback
+`/__gpm/oidc/callback` and the sign-out path `/__gpm/oidc/logout`. A request on one of them is handled like this:
 
 | Gate | On another gate's pass-through path |
 |------|-------------------------------------|
@@ -67,6 +67,7 @@ upstream steps are skipped.
 | Locations carry gates that own different paths | One extra route per gate |
 | Locations carry different gates that own a common path | The host route; neither sign-in can complete |
 | The gate is `auth-request` with `pathPrefix: /` | The host route |
+| The gate cannot work (its secret does not resolve, or its provider is of another type) | The gate's extra route, which answers `503`. Without a usable provider an `auth-request` gate owns the default prefix `/outpost.goauthentik.io` |
 
 A gate that cannot be built (an interactive mode on a provider of another
 type) refuses every request on the routes that carry it with `503`, another
@@ -125,38 +126,46 @@ inline auth block's identity provider also contributes to that host's
 identity-header strip set and trusted-proxy set, exactly as a referenced auth
 middleware's does.
 
-**Headers a direct client may not send.** Besides the identity headers (whose
-trust tier is the auth provider's `trustedProxies`), every request loses the
-URL and method overrides that would ask a backend to treat it as a different
-request, whoever sent them (a CDN forwards them from the client unchanged):
-`X-Original-URL`, `X-Rewrite-URL`, `X-Original-URI`, `X-Forwarded-URI`,
-`X-Forwarded-Method`, `X-HTTP-Method-Override`, `X-HTTP-Method` and
-`X-Method-Override`. The client-address and forwarded-request headers
-`True-Client-IP`, `X-Client-IP`, `X-Real-IP`, `CF-Connecting-IP`,
-`Forwarded`, `X-Original-Forwarded-For`, `X-Cluster-Client-IP`,
-`Fastly-Client-IP`, `X-Azure-ClientIP`, `X-Forwarded-Port`,
-`X-Forwarded-Prefix`, `X-Forwarded-Scheme`, `X-Forwarded-Ssl`,
-`X-Forwarded-Server`, `Front-End-Https`, `X-Url-Scheme`,
-`X-Forwarded-Path`, `X-Envoy-Original-Path`, `X-Original-Host`, `X-Host`,
-and the client-certificate headers a front TLS terminator sets
-(`X-Forwarded-Tls-Client-Cert`, `X-Forwarded-Tls-Client-Cert-Info`,
-`X-Forwarded-Client-Cert`, `Ssl-Client-Cert`, `Ssl-Client-Verify`,
-`X-Ssl-Client-Dn`) follow the client-IP tier: a peer in the host's effective
-`trustedProxies` may carry them, any other peer loses them. A header spelled
-with `_` in place of `-` (`X_Forwarded_User`, `Remote_User`) is removed under
-the same tier as the hyphen form, because CGI-style backends read both as one
-variable; other underscore headers pass unchanged. gpm sets `X-Real-IP` and `X-Forwarded-For`
-itself afterwards. A `Host` header whose port part is not a
-number in range (or that carries a second colon) is answered `400` before
-routing, so nothing but a name and a real port is ever forwarded upstream. A
-request target not in origin form is answered `400` before routing too. A
-request body may stall for at most 60 seconds between reads before the
-connection's read deadline cuts it off; an upload that keeps moving is not
-bounded (protocol upgrades keep no deadline at all). The response side mirrors
-it: a proxied response write that makes no progress for 60 seconds (a client
-that stopped reading) fails and frees the upstream request; a stream that is
-idle between writes (server-sent events) or a client that reads slowly but
-steadily is not cut off.
+**Headers a direct client may not send.** These request headers are removed
+before any gate runs. The peer that may keep a group depends on the group:
+
+| Group | Kept for | Names |
+|---|---|---|
+| Identity | A peer in the `forwardAuth.trustedProxies` of an identity provider the host uses | [List below](#identity-headers), plus the headers the host's own auth providers assert, its `tls.clientAuth.identityHeaders.subjectHeader` and [`settings.stripIdentityHeaders`](../reference/config/settings/security-headers.md#settings-strip-identity-headers) |
+| URL and method overrides | Nobody (a CDN forwards them from the client unchanged) | `X-Original-URL`, `X-Rewrite-URL`, `X-Original-URI`, `X-Forwarded-URI`, `X-Forwarded-Method`, `X-HTTP-Method-Override`, `X-HTTP-Method`, `X-Method-Override` |
+| Client address and forwarded request | A peer in the host's effective `trustedProxies` | `True-Client-IP`, `X-Client-IP`, `X-Real-IP`, `CF-Connecting-IP`, `Forwarded`, `X-Original-Forwarded-For`, `X-Cluster-Client-IP`, `Fastly-Client-IP`, `X-Azure-ClientIP`, `X-Forwarded-Port`, `X-Forwarded-Prefix`, `X-Forwarded-Scheme`, `X-Forwarded-Ssl`, `X-Forwarded-Server`, `Front-End-Https`, `X-Url-Scheme`, `X-Forwarded-Path`, `X-Envoy-Original-Path`, `X-Original-Host`, `X-Host` |
+| Client certificate of a front TLS terminator | A peer in the host's effective `trustedProxies` | `X-Forwarded-Tls-Client-Cert`, `X-Forwarded-Tls-Client-Cert-Info`, `X-Forwarded-Client-Cert`, `Ssl-Client-Cert`, `Ssl-Client-Verify`, `X-Ssl-Client-Dn` |
+
+- **Underscore spellings.** A header spelled with `_` in place of `-` (`X_Forwarded_User`, `Remote_User`) is removed under the same rule as the hyphen form, because CGI-style backends read both as one variable. Other underscore headers pass unchanged.
+- **Written by gpm.** gpm sets `X-Real-IP`, `X-Forwarded-For`, `X-Forwarded-Host` and `X-Forwarded-Proto` itself afterwards.
+
+<span id="identity-headers"></span>
+
+The complete built-in identity list, the same on every host with or without
+authentication:
+
+| Family | Names |
+|---|---|
+| Remote user | `Remote-User`, `Remote-Groups`, `Remote-Name`, `Remote-Email`, `X-Remote-User`, `X-Remote-Groups` |
+| Forwarded user | `X-Forwarded-User`, `X-Forwarded-Email`, `X-Forwarded-Groups`, `X-Forwarded-Preferred-Username`, `X-Forwarded-Login` |
+| Plain | `X-User`, `X-Email`, `X-Groups`, `X-Auth-User`, `X-Authenticated-User`, `X-Proxy-User` |
+| Web auth | `X-Webauth-User`, `X-Webauth-Email`, `X-Webauth-Name`, `X-Webauth-Groups`, `X-Grafana-User` |
+| Access proxies | `X-Ms-Client-Principal-Name`, `X-Goog-Authenticated-User-Email`, `Cf-Access-Authenticated-User-Email` |
+| Client certificate | `X-Client-Cert-Subject`, `X-Client-Cert-SAN`, `X-Client-Cert-Serial`, `X-Client-Cert-Fingerprint` |
+| Whole prefixes | `X-Auth-Request-*`, `X-Authentik-*` (except `X-Authentik-Csrf`, a CSRF token) |
+
+- **A gate's own headers arrive.** The removal runs first, so what a gate or `tls.clientAuth.identityHeaders` sets reaches the upstream, also under a name on the list and when the client names it in `Connection`.
+- **A backend with a name of its own.** Add it to [`settings.stripIdentityHeaders`](../reference/config/settings/security-headers.md#settings-strip-identity-headers).
+
+**Requests refused before routing.** A `Host` header whose port part is not a
+number in range (or that carries a second colon) is answered `400`, so nothing
+but a name and a real port is ever forwarded upstream. A request target not in
+origin form is answered `400` too.
+
+**Stalled bodies and responses.**
+
+- A request body may stall for at most 60 seconds between reads before the connection's read deadline cuts it off. An upload that keeps moving is not bounded, and protocol upgrades keep no deadline at all.
+- A proxied response write that makes no progress for 60 seconds (a client that stopped reading) fails and frees the upstream request. A stream that is idle between writes (server-sent events) or a client that reads slowly but steadily is not cut off.
 
 **Headers set by a headers middleware.** A `setRequest` header reaches the
 upstream even when the client names it in its `Connection` header (which
@@ -219,6 +228,13 @@ HTTP/2) before routing and before every tier above:
   started with `GODEBUG=http2xconnect=1`), it gets the same `405`; the reverse
   proxy could not carry it either.
 
+## Overlong request targets (414)
+
+With [`settings.requestLimits.maxTargetBytes`](../reference/config/settings/request-limits.md)
+set, a request whose path plus query string is longer gets `414 URI Too Long`
+before the in-flight limit, routing and every tier above, `CONNECT` included. It
+is recorded with `deny: uri-too-long`, and no upstream is contacted.
+
 ## When the client goes away first (499)
 
 A client that closes the request before the upstream has sent response
@@ -247,8 +263,8 @@ headers (a browser leaving a page with an open event stream or long poll,
 - **A client that aborts in the middle of an upload** may be recorded as
   either `499` or `502`, depending on which side notices first: the
   cancelled request (`499`) or the failed body read (`502`).
-- **After the response headers** this rule does not apply: a client that
-  leaves during the body is handled as before.
+- **After the response headers** this rule does not apply: see
+  [Responses cut short](#responses-cut-short).
 - **What you no longer see.** With the default unbounded upstream
   response-header timeout, an upstream that hangs without answering and whose
   clients give up is now recorded only as `499`: no `5xx`, no
@@ -261,6 +277,28 @@ headers (a browser leaving a page with an open event stream or long poll,
   `GPM_UPSTREAM_RESPONSE_HEADER_TIMEOUT` fleet-wide, or `timeouts.readSeconds`
   on the proxy host), which turns the wait into a `504` with an upstream error,
   and/or alert on the rate of `499` per host.
+
+
+## Responses cut short
+
+A response can end before its end: the client leaves during the body, or the
+upstream breaks off.
+
+- **Recorded once**, like any other request: one access log entry, one analytics
+  event, one count in `gpm_http_requests_total`.
+- **What the record holds.** The status gpm answered with, the body bytes written
+  until then, and the marker `cutShort: true` on the log line and the
+  `GET /api/logs` entry.
+- **Status without an answer.** When nothing had been sent yet, the status is
+  `499` if the client had left and `500` otherwise.
+- **The abort still reaches the other side.** gpm closes an HTTP/1.1 connection
+  and resets an HTTP/2 stream, so the client never takes a truncated body for a
+  complete one.
+- **The upstream may have acted on the request.** It received the request in
+  full or in part, which is why the entry is kept.
+- **Small responses** can fit into the network buffers of both sides. gpm then
+  finishes writing before it can notice that the client left, and the entry
+  carries no marker.
 
 ## Path composition
 
@@ -320,7 +358,7 @@ inferred from another.
 |------|---------|-----------------|------------------|
 | L4 | `settings.proxyProtocol.trustedCIDRs` | Which peers may rewrite the connection address itself with a PROXY protocol header. | The real TCP peer. |
 | L7 | `settings.trustedProxies`, or a proxy host's own `trustedProxies` | Which peers' `X-Forwarded-For` is believed when deriving the client IP. | The connection address (after L4). |
-| Identity | `identityProvider.forwardAuth.trustedProxies` | Which peers may assert identity headers (`Remote-User`, `X-authentik-*`, ...). | The connection address (after L4). |
+| Identity | `identityProvider.forwardAuth.trustedProxies` | Which peers may assert [identity headers](#identity-headers) (`Remote-User`, `X-authentik-*`, ...). | The connection address (after L4). |
 
 ### How the client IP is derived
 

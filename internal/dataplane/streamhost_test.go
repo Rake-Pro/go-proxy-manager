@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -338,7 +339,7 @@ func TestTCPAcceptLoopRetriesTemporaryErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 	emfile := &net.OpError{Op: "accept", Net: "tcp", Err: os.NewSyscallError("accept4", syscall.EMFILE)}
-	f := &tcpForwarder{ln: &failingListener{Listener: ln, errs: []error{emfile, emfile, emfile}}}
+	f := &tcpForwarder{perHost: map[string]int{}, ln: &failingListener{Listener: ln, errs: []error{emfile, emfile, emfile}}}
 	f.routes.Store(&streamRoutes{def: &streamTarget{name: "s", addr: backend}})
 	done := make(chan struct{})
 	go func() { f.acceptLoop(); close(done) }()
@@ -457,6 +458,159 @@ func TestTCPStreamMaxConnsPerSource(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatal("closing a connection must free its slot")
 		}
+	}
+}
+
+// maxConns caps the open connections of a TCP stream host over all clients. A
+// reload that adds, lowers, raises or removes the cap applies to the next
+// connection, counts the connections opened before it and closes none of them.
+func TestTCPStreamMaxConns(t *testing.T) {
+	backend, stop := tcpEcho(t)
+	defer stop()
+	logs := captureLockedLog(t)
+	routes := func(max int) *streamRoutes {
+		return &streamRoutes{def: &streamTarget{name: "s", addr: backend, maxConns: max}}
+	}
+	f, err := startTCPForwarder(0, routes(0), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.stop()
+	dial := func() net.Conn {
+		t.Helper()
+		c, err := net.Dial("tcp", f.ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.Close() })
+		return c
+	}
+	open := func(when string) net.Conn {
+		t.Helper()
+		c := dial()
+		if !echoOnce(c, "x", time.Second) {
+			t.Fatalf("%s: a connection must be forwarded", when)
+		}
+		return c
+	}
+	refused := func(when string) {
+		t.Helper()
+		if !closedWithin(dial(), 2*time.Second) {
+			t.Fatalf("%s: a connection over maxConns must be closed", when)
+		}
+	}
+	held := []net.Conn{open("no cap"), open("no cap"), open("no cap")}
+	alive := func(when string) {
+		t.Helper()
+		for i, c := range held {
+			if !echoOnce(c, "y", time.Second) {
+				t.Fatalf("%s: open connection %d was dropped", when, i)
+			}
+		}
+	}
+
+	f.setRoutes(routes(2))
+	alive("cap added below the open count")
+	refused("cap added below the open count")
+	refused("again")
+	if n := strings.Count(logs.String(), "host is at maxConns"); n != 1 {
+		t.Fatalf("%d log lines for two refusals, want one:\n%s", n, logs)
+	}
+
+	f.setRoutes(routes(4))
+	held = append(held, open("cap raised"))
+	refused("cap raised, full again")
+	alive("cap raised")
+
+	held[0].Close()
+	held = held[1:]
+	if !waitFor(t, 2*time.Second, func() bool { return echoOnce(dial(), "z", 300*time.Millisecond) }) {
+		t.Fatal("closing a connection must free its slot")
+	}
+
+	f.setRoutes(routes(0))
+	held = append(held, open("cap removed"), open("cap removed"), open("cap removed"))
+	alive("cap removed")
+}
+
+// maxConns reaches the listener from the stored stream host, and a config
+// reload changes it under the open connections.
+func TestStreamHostMaxConnsFromConfig(t *testing.T) {
+	backend, stop := tcpEcho(t)
+	defer stop()
+	port := freePort(t)
+	m := newStreamManager()
+	defer m.stopAll()
+	reload := func(max int) {
+		m.reload(model.Config{StreamHosts: []model.StreamHost{{
+			ObjectMeta: model.ObjectMeta{Name: "s"}, ListenPort: port, Protocol: "tcp", MaxConns: max,
+			Target: model.StreamTarget{Host: "127.0.0.1", Port: portOf(t, backend)},
+		}}}, nil)
+	}
+	dial := func() net.Conn {
+		t.Helper()
+		c, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.Close() })
+		return c
+	}
+	reload(1)
+	a := dial()
+	if !echoOnce(a, "a", time.Second) {
+		t.Fatal("a connection within the cap must be forwarded")
+	}
+	if !closedWithin(dial(), 2*time.Second) {
+		t.Fatal("a connection over the configured maxConns must be closed")
+	}
+	reload(2)
+	if b := dial(); !echoOnce(b, "b", time.Second) || !echoOnce(a, "a", time.Second) {
+		t.Fatal("a reload that raises maxConns must admit one more and keep the open connection")
+	}
+	if !closedWithin(dial(), 2*time.Second) {
+		t.Fatal("a connection over the reloaded maxConns must be closed")
+	}
+}
+
+// The cap is per stream host, and a client that the access list or the
+// per-source cap refuses never takes one of the host's slots.
+func TestTCPStreamMaxConnsCountsAdmittedConnectionsPerHost(t *testing.T) {
+	f := &tcpForwarder{perSource: map[string]int{}, perHost: map[string]int{}, fullLog: map[string]time.Time{}}
+	if !f.acquireHost("a", 1) || f.acquireHost("a", 1) || !f.acquireHost("b", 1) {
+		t.Fatal("two hosts on one port must have a cap each")
+	}
+	f.releaseHost("a")
+	f.releaseHost("b")
+	if len(f.perHost) != 0 {
+		t.Fatalf("released hosts stay in the table: %v", f.perHost)
+	}
+
+	for name, target := range map[string]*streamTarget{
+		"access list":    {name: "s", addr: "192.0.2.1:1", maxConns: 1, acls: []accessList{compileAccessList(model.AccessList{Rules: []model.IPRule{{Action: "allow", CIDR: "192.0.2.0/24"}}})}},
+		"per-source cap": {name: "s", addr: "192.0.2.1:1", maxConns: 1, maxPerSource: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, err := startTCPForwarder(0, &streamRoutes{def: target}, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.stop()
+			f.acquireSource("s\x00"+udpSourceKey(net.ParseIP("127.0.0.1")), 1)
+			c, err := net.Dial("tcp4", f.ln.Addr().(*net.TCPAddr).AddrPort().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			if !closedWithin(c, 2*time.Second) {
+				t.Fatal("the connection must be refused")
+			}
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if len(f.perHost) != 0 || len(f.fullLog) != 0 {
+				t.Fatalf("a refused client took a host slot: %v", f.perHost)
+			}
+		})
 	}
 }
 

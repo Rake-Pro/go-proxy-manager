@@ -593,9 +593,6 @@ func TestNoPassThroughRouteWhenInDoubt(t *testing.T) {
 			})
 			h.Locations[0].Auth = &model.AuthMiddleware{IdentityProvider: "root-ar", Mode: model.AuthModeAuthRequest}
 		}},
-		{"unknown identity provider", func(_ *model.Config, h *model.ProxyHost) {
-			h.Locations[0].Auth = &model.AuthMiddleware{IdentityProvider: "missing", Mode: model.AuthModeOIDC}
-		}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -711,6 +708,49 @@ func TestPassThroughRouteSharedAndFailClosed(t *testing.T) {
 		rec := ptServe(hh, ptCallback, ptWAN)
 		if rec.Code != http.StatusServiceUnavailable || rec.Body.String() == "BACKEND" {
 			t.Fatalf("got %d %q, want 503 and never the backend", rec.Code, rec.Body.String())
+		}
+	})
+	// A gate whose provider is of another type, or missing, fails the same
+	// way: its own path answers 503, the rest of the host serves as before.
+	for _, tc := range []struct {
+		name  string
+		auth  model.AuthMiddleware
+		owned []string
+	}{
+		{"oidc mode on an auth-request provider", model.AuthMiddleware{IdentityProvider: "ar", Mode: model.AuthModeOIDC}, []string{ptCallback, oidcLogoutPath}},
+		{"oidc mode on a forward-auth provider", model.AuthMiddleware{IdentityProvider: "fa", Mode: model.AuthModeOIDC}, []string{ptCallback, oidcLogoutPath}},
+		{"auth-request mode on an oidc provider", model.AuthMiddleware{IdentityProvider: "oidc", Mode: model.AuthModeAuthRequest}, []string{ptOutpostURL, defaultOutpostPrefix}},
+		{"oidc mode on a missing provider", model.AuthMiddleware{IdentityProvider: "missing", Mode: model.AuthModeOIDC}, []string{ptCallback, oidcLogoutPath}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			host, _, _ := ptLocationHost(t, &tc.auth)
+			hh := ptBuild(t, ptConfig(t, ar.URL, idp.server.URL), host)
+			for _, path := range append([]string{"/admin/x"}, tc.owned...) {
+				if rec := ptServe(hh, path, ptWAN); rec.Code != http.StatusServiceUnavailable || rec.Body.String() == "BACKEND" {
+					t.Errorf("%s: got %d %q, want 503 and never the backend", path, rec.Code, rec.Body.String())
+				}
+			}
+			if rec := ptServe(hh, "/public", ptWAN); rec.Body.String() != "BACKEND" {
+				t.Errorf("/public: got %d %q, want the backend", rec.Code, rec.Body.String())
+			}
+		})
+	}
+	t.Run("an unusable gate never takes the path of a working one", func(t *testing.T) {
+		for _, order := range []string{"working first", "unusable first"} {
+			host, _, _ := ptLocationHost(t, ptOIDC)
+			l := second(t)
+			l.Auth = &model.AuthMiddleware{IdentityProvider: "ar", Mode: model.AuthModeOIDC}
+			host.Locations = append(host.Locations, l)
+			if order == "unusable first" {
+				host.Locations[0], host.Locations[1] = host.Locations[1], host.Locations[0]
+			}
+			hh := ptBuild(t, ptConfig(t, ar.URL, idp.server.URL), host)
+			if got := signInAt(t, routed(hh), idp, "/admin/x"); got != "/admin/x" {
+				t.Fatalf("%s: the backend first answered on %q", order, got)
+			}
+			if rec := ptServe(hh, "/app/x", ptWAN); rec.Code != http.StatusServiceUnavailable {
+				t.Fatalf("%s: the unusable gate's own location: got %d, want 503", order, rec.Code)
+			}
 		}
 	})
 }
@@ -851,7 +891,7 @@ func TestPassThroughHeadersUnchangedByInnerGate(t *testing.T) {
 // test is symmetric and covers every pairing of the exact callback path and
 // outpost prefixes (equal, nested, disjoint, covering the callback).
 func TestOwnedPathsOverlap(t *testing.T) {
-	cb := ownedPaths{exact: oidcCallbackPath}
+	cb := ownedPaths{exact: oidcOwnedPaths}
 	pfx := func(p string) ownedPaths { return ownedPaths{prefix: p} }
 	cases := []struct {
 		a, b ownedPaths
@@ -862,6 +902,7 @@ func TestOwnedPathsOverlap(t *testing.T) {
 		{cb, pfx("/__gpm"), true},
 		{cb, pfx("/__gpm/oidc"), true},
 		{cb, pfx(oidcCallbackPath), true},
+		{cb, pfx(oidcLogoutPath), true},
 		{cb, pfx("/__gpm/oidc/call"), false},
 		{pfx("/out"), pfx("/out"), true},
 		{pfx("/out"), pfx("/out/inner"), true},

@@ -1,6 +1,8 @@
 package model
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"reflect"
 	"strings"
@@ -151,4 +153,136 @@ func joinYAMLPath(parent, key string) string {
 		return key
 	}
 	return parent + "." + key
+}
+
+// UnknownJSONKeys reports every object key in data that json.Unmarshal into out
+// would drop, by dotted path, in document order. Known keys come from out's
+// type, never from a list, and are compared without regard to case, as
+// encoding/json does. Unlike json.Decoder.DisallowUnknownFields it finds all of
+// them, names the whole path, and looks inside types with their own
+// UnmarshalJSON (UpstreamTLS, SecurityHeaderValue), which decode leniently.
+//
+// The keys of a map are data and never unknown; its values are checked. data
+// must be a document json.Unmarshal accepted: a syntax error ends the walk.
+func UnknownJSONKeys(data []byte, out any) []string {
+	t := reflect.TypeOf(out)
+	if t == nil {
+		return nil
+	}
+	var found []string
+	_ = walkUnknownJSON(json.NewDecoder(bytes.NewReader(data)), t, "", &found)
+	return found
+}
+
+// walkUnknownJSON consumes the next JSON value of dec and compares it with t.
+func walkUnknownJSON(dec *json.Decoder, t reflect.Type, path string, found *[]string) error {
+	for t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	isMap, isList := t.Kind() == reflect.Map, t.Kind() == reflect.Slice || t.Kind() == reflect.Array
+	if t.Kind() != reflect.Struct && !isMap && !isList {
+		return skipJSON(dec)
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	switch tok {
+	case json.Delim('{'):
+		var fields map[string]reflect.Type
+		if t.Kind() == reflect.Struct {
+			fields = jsonFieldTypes(t)
+		}
+		for dec.More() {
+			tok, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			key, _ := tok.(string)
+			child := joinYAMLPath(path, key)
+			var ft reflect.Type
+			switch {
+			case isMap:
+				ft = t.Elem()
+			case fields != nil:
+				ft = foldedField(fields, key)
+				if ft == nil {
+					*found = append(*found, child)
+				}
+			}
+			if ft == nil {
+				err = skipJSON(dec)
+			} else {
+				err = walkUnknownJSON(dec, ft, child, found)
+			}
+			if err != nil {
+				return err
+			}
+		}
+	case json.Delim('['):
+		for i := 0; dec.More(); i++ {
+			if isList {
+				err = walkUnknownJSON(dec, t.Elem(), fmt.Sprintf("%s[%d]", path, i), found)
+			} else {
+				err = skipJSON(dec)
+			}
+			if err != nil {
+				return err
+			}
+		}
+	default:
+		return nil // a scalar: nothing under it
+	}
+	_, err = dec.Token() // the closing delimiter
+	return err
+}
+
+func skipJSON(dec *json.Decoder) error {
+	var v json.RawMessage
+	return dec.Decode(&v)
+}
+
+// jsonFieldTypes maps t's JSON keys to their field types, embedded structs
+// flattened, as encoding/json sees them.
+func jsonFieldTypes(t reflect.Type) map[string]reflect.Type {
+	out := map[string]reflect.Type{}
+	for i := 0; i < t.NumField(); i++ {
+		f := t.Field(i)
+		tag := f.Tag.Get("json")
+		if tag == "-" || (f.PkgPath != "" && !f.Anonymous) {
+			continue
+		}
+		name, _, _ := strings.Cut(tag, ",")
+		if name == "" && f.Anonymous {
+			ft := f.Type
+			if ft.Kind() == reflect.Pointer {
+				ft = ft.Elem()
+			}
+			if ft.Kind() == reflect.Struct {
+				for k, v := range jsonFieldTypes(ft) {
+					if _, own := out[k]; !own {
+						out[k] = v
+					}
+				}
+				continue
+			}
+		}
+		if name == "" {
+			name = f.Name
+		}
+		out[name] = f.Type
+	}
+	return out
+}
+
+func foldedField(fields map[string]reflect.Type, key string) reflect.Type {
+	if t, ok := fields[key]; ok {
+		return t
+	}
+	for name, t := range fields {
+		if strings.EqualFold(name, key) {
+			return t
+		}
+	}
+	return nil
 }

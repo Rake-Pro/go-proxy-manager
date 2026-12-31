@@ -57,9 +57,9 @@ Docker-specific items below differ. Design note:
 | <span id="settings-docker-discovery-tls-key"></span> `tlsKey` | string | none | no | Absolute path to the client key. Set with `tlsCert`. |
 | <span id="settings-docker-discovery-tls-ca"></span> `tlsCA` | string | none | no | Absolute path to the PEM bundle verifying the endpoint. There is no skip-verify option. |
 | <span id="settings-docker-discovery-network"></span> `network` | string | first non-`host` network | no | Docker network whose per-container IP becomes the upstream host. Mutually exclusive with `usePublishedPorts`. |
-| <span id="settings-docker-discovery-allow-link-local"></span> `allowLinkLocal` | bool | `false` | no | Accept a link-local container address (`169.254.0.0/16`, `fe80::/10`) as the upstream. Off: a link-local address is not used (with `network` set the container is skipped with the reason in the status; unset, its address on the next network by name is tried). Ignored with `usePublishedPorts`. |
+| <span id="settings-docker-discovery-allow-link-local"></span> `allowLinkLocal` | bool | `false` | no | Accept a link-local container address (`169.254.0.0/16`, `fe80::/10`, or an IPv6 address that embeds one) as the upstream. Off: a link-local address is not used (with `network` set the container is skipped with the reason in the status; unset, its address on the next network by name is tried). Ignored with `usePublishedPorts`. |
 | <span id="settings-docker-discovery-use-published-ports"></span> `usePublishedPorts` | bool | `false` | no | Forward to the host-published port instead of the container IP. |
-| <span id="settings-docker-discovery-published-host"></span> `publishedHost` | string | `127.0.0.1` | no | Address a published port is reached on. Only valid with `usePublishedPorts`. |
+| <span id="settings-docker-discovery-published-host"></span> `publishedHost` | string | `127.0.0.1` | no | Hostname or IP address a published port is reached on. Only valid with `usePublishedPorts`. |
 | <span id="settings-docker-discovery-include-stopped"></span> `includeStopped` | bool | `false` | no | List non-running containers too. A stopped container has no address, so its host is skipped and frozen rather than derived. |
 | <span id="settings-docker-discovery-poll-interval"></span> `pollInterval` | duration | `1m` | no | Fallback loop interval, minimum `15s`. Events drive the normal case. |
 | <span id="settings-docker-discovery-allowed-domain-suffixes"></span> `allowedDomainSuffixes` | []string | none | **yes** | Bounds every hostname a label can publish. A derived domain must equal one of these or end in `.` + one of them. |
@@ -79,7 +79,7 @@ sub-key is settable and applied verbatim:
 | `template.defaultDNS` | `DNSSyncPolicy` | [ProxyHost: `dns`](../proxy-host.md#proxy-host-dns): `lanDirect`, `publicCname` |
 
 Every other template key (`middlewares`, `accessLists`, `accessListsMode`, `robotsNoIndex`, `tags`, `trustedProxies`,
-`stripResponseHeaders`, `pathBlock`, `securityHeaders`, `allowedDomainSuffixes`, `allowedHostnames`) is documented on
+`stripResponseHeaders`, `pathBlock`, `accessLog`, `securityHeaders`, `allowedDomainSuffixes`, `allowedHostnames`) is documented on
 [Kubernetes Ingress discovery](ingress-discovery.md), which uses the identical
 type. That includes the [`trustedProxies` states](ingress-discovery.md#settings-ingress-discovery-template-trusted-proxies) and the [tag rule](ingress-discovery.md#tags-on-managed-hosts), which apply to Docker discovery unchanged.
 
@@ -204,9 +204,8 @@ Two modes, one choice, decided by where gpm itself runs.
   [Ingress discovery](ingress-discovery.md), except a template's or profile's own
   `upstream`/`upstreamGroupRef`, which Docker discovery ignores (a location's
   group is still checked). A stored config already failing the
-  check loads with a config warning; object writes on it are accepted, a
-  settings write is refused until it fixes the reference, and the check is off
-  for object writes, reverts and restores until the stored state passes again.
+  check loads with a config warning, and a write on it is accepted unless it
+  adds another reference error.
 - **One commit per reconcile**, authored by `docker-discovery`
   (`Docker discovery: reconcile (+N ~M -K)`). A reconcile that finds no drift
   writes nothing.

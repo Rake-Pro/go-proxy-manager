@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -21,6 +22,7 @@ import (
 	"time"
 
 	"github.com/Rake-Pro/go-proxy-manager/internal/model"
+	"github.com/Rake-Pro/go-proxy-manager/internal/netguard"
 	"golang.org/x/crypto/acme"
 )
 
@@ -128,7 +130,7 @@ func newClient(ctx context.Context, certDir, directoryURL, email string, eab *ac
 		acct.Contact = []string{"mailto:" + email}
 	}
 	if _, err := client.Register(ctx, acct, acme.AcceptTOS); err != nil && !errors.Is(err, acme.ErrAccountAlreadyExists) {
-		return nil, fmt.Errorf("register ACME account: %w", err)
+		return nil, fmt.Errorf("register ACME account: %w", model.RedactURLError(err))
 	}
 	return client, nil
 }
@@ -144,13 +146,31 @@ const (
 
 var errACMERedirect = errors.New("acme: the CA answered with a redirect, which is not followed")
 
-// acmeHTTPClient is the HTTP client of every acme.Client. It keeps the default
-// transport (so proxy settings from the environment still apply), does not
-// follow redirects and caps each response body at maxACMEBody.
+// refuseLinkLocal is the shared connect-time link-local guard (netguard), used
+// by every connection this package opens itself.
+var refuseLinkLocal = netguard.Control("")
+
+// guardedTransport is the default transport with that guard on its dialer. It
+// carries the ACME CA and Cloudflare exchanges. Proxy settings from the
+// environment still apply; the guard then sees the proxy's address, and where
+// the proxy connects to is the proxy's to decide.
+var guardedTransport = func() *http.Transport {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.DialContext = (&net.Dialer{
+		Timeout:   30 * time.Second,
+		KeepAlive: 30 * time.Second,
+		Control:   refuseLinkLocal,
+	}).DialContext
+	return tr
+}()
+
+// acmeHTTPClient is the HTTP client of every acme.Client. It uses
+// guardedTransport (so proxy settings from the environment still apply), does
+// not follow redirects and caps each response body at maxACMEBody.
 var acmeHTTPClient = &http.Client{
 	Timeout:       acmeHTTPTimeout,
 	CheckRedirect: func(*http.Request, []*http.Request) error { return errACMERedirect },
-	Transport:     cappedTransport{base: http.DefaultTransport},
+	Transport:     cappedTransport{base: guardedTransport},
 }
 
 // effectiveDirectoryURL is the directory a certificate talks to: its own, or
@@ -185,7 +205,7 @@ func acmeHTTPClientFor(spec *model.ACMESpec) (*http.Client, error) {
 	for _, c := range certs {
 		pool.AddCert(c)
 	}
-	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr := guardedTransport.Clone()
 	tr.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
 	return &http.Client{
 		Timeout:       acmeHTTPClient.Timeout,

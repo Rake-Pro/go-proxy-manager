@@ -2806,6 +2806,59 @@ func TestDerivedHostInheritsPathBlockSwitch(t *testing.T) {
 	}
 }
 
+// accessLog.redactPaths reaches the derived host from the profile its Ingress
+// selects (the default template's list otherwise), as a copy, and the stored
+// host then reconciles without a change.
+func TestDerivedHostInheritsRedactPaths(t *testing.T) {
+	f := newFakeAPI(t, "tok")
+	f.handler = func(w http.ResponseWriter, r *http.Request) {
+		writeList(w, []string{
+			ingressJSON("web", "cloud", map[string]string{
+				model.AnnotationManaged: "true", model.AnnotationProfile: "sso-internal",
+			}, "cloud.example.com"),
+			ingressJSON("web", "paste", map[string]string{model.AnnotationManaged: "true"}, "paste.example.com"),
+		}, "")
+	}
+	s := profileSettings(f)
+	prof := s.Profiles["sso-internal"]
+	prof.AccessLog = &model.HostAccessLog{RedactPaths: []string{"/api/webhook/"}}
+	s.Profiles["sso-internal"] = prof
+	s.Template.AccessLog = &model.HostAccessLog{RedactPaths: []string{"/s/"}}
+	cfg := &model.Config{}
+	rec := &recorder{}
+	d := newDiscoverer(f, cfg, &model.Settings{IngressDiscovery: s}, rec)
+	if err := d.Reconcile(context.Background()); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	if len(rec.upserts) != 2 {
+		t.Fatalf("upserts = %d, want 2", len(rec.upserts))
+	}
+	for _, h := range rec.upserts {
+		want, src := "/s/", s.Template.AccessLog
+		if h.Domains[0] == "cloud.example.com" {
+			want, src = "/api/webhook/", prof.AccessLog
+		}
+		if h.AccessLog == nil || strings.Join(h.AccessLog.RedactPaths, ",") != want {
+			t.Fatalf("host %v: accessLog = %+v, want %s", h.Domains, h.AccessLog, want)
+		}
+		if h.AccessLog == src || &h.AccessLog.RedactPaths[0] == &src.RedactPaths[0] {
+			t.Errorf("host %v shares its accessLog block with the settings", h.Domains)
+		}
+		if err := h.Validate(); err != nil {
+			t.Errorf("derived host must be valid: %v", err)
+		}
+	}
+
+	cfg.ProxyHosts = append([]model.ProxyHost(nil), rec.upserts...)
+	rec.upserts = nil
+	if err := d.Reconcile(context.Background()); err != nil {
+		t.Fatalf("second reconcile: %v", err)
+	}
+	if len(rec.upserts) != 0 {
+		t.Fatalf("a second reconcile rewrote %d hosts", len(rec.upserts))
+	}
+}
+
 func TestDerivedHostInheritsStripResponseHeadersFromAProfile(t *testing.T) {
 	f := newFakeAPI(t, "tok")
 	f.handler = func(w http.ResponseWriter, r *http.Request) {

@@ -6,12 +6,12 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"strings"
 	"time"
 
 	"github.com/Rake-Pro/go-proxy-manager/internal/model"
+	"github.com/Rake-Pro/go-proxy-manager/internal/netguard"
 	"github.com/rs/zerolog/log"
 )
 
@@ -74,8 +74,8 @@ func NewACMEDNSSolver(cfg ACMEDNSConfig, opts ...ACMEDNSOption) (*ACMEDNSSolver,
 	if err := model.ValidateResolvedOutboundURL("acme-dns: baseURL", base, cfg.AllowInsecureLocal); err != nil {
 		return nil, err
 	}
-	if u, err := url.Parse(base); err == nil && u.Scheme == "http" && !isLoopbackHost(u.Hostname()) {
-		log.Warn().Str("host", u.Host).Msg("acme-dns: baseURL is plain http; the X-Api-User and X-Api-Key credentials are sent unencrypted, use an https URL")
+	if u, err := url.Parse(base); err == nil && u.Scheme == "http" && !netguard.IsLocalHost(u.Hostname()) {
+		log.Warn().Str("host", shownHost(base)).Msg("acme-dns: baseURL is plain http; the X-Api-User and X-Api-Key credentials are sent unencrypted, use an https URL")
 	}
 	user := strings.TrimSpace(cfg.Username)
 	if user == "" {
@@ -153,13 +153,4 @@ func (s *ACMEDNSSolver) checkDelegation(ctx context.Context, name string) {
 	}
 	log.Warn().Str("record", name).Str("cname", target).Str("subdomain", s.subdomain).
 		Msg("acme-dns: challenge name is not delegated to this acme-dns account; add a CNAME from it to <subdomain>.<acme-dns zone>")
-}
-
-// isLoopbackHost reports whether host is localhost or a loopback IP literal.
-func isLoopbackHost(host string) bool {
-	if strings.EqualFold(host, "localhost") {
-		return true
-	}
-	addr, err := netip.ParseAddr(host)
-	return err == nil && addr.IsLoopback()
 }

@@ -334,6 +334,10 @@ func TestParseYAML(t *testing.T) {
 		{"alias expansion under the library ratio", "/proxy-hosts/_parse", "application/yaml", paddedAliasBomb(), 400, "", false, "more than 100000 nodes"},
 		{"ordinary anchors and merge keys", "/proxy-hosts/_parse", "application/yaml", anchoredHostYAML, 200, "app", true, ""},
 		{"body over the cap", "/proxy-hosts/_parse", "application/yaml", "name: app\nx: " + strings.Repeat("a", 1<<20) + "\n", 400, "", false, "too large"},
+		{"markup as the upstream host", "/proxy-hosts/_parse", "application/yaml", strings.Replace(hostYAML, "10.0.0.5", `"<img src=x>"`, 1), 200, "app", false, `proxy host "app": upstream.host: "<img src=x>" must be a hostname or an IP address`},
+		{"markup as a group member", "/upstream-groups/_parse", "application/yaml", "name: pool\nupstreams:\n  - {scheme: http, host: '<b>', port: 80}\n", 200, "pool", false, "upstreams[0].host"},
+		{"markup as the ACME contact", "/certificates/_parse", "application/yaml", "name: web\ntype: acme\ndomains: [app.example.com]\nacme: {email: '<b>@example.com', challenge: http-01}\n", 200, "web", false, "acme.email"},
+		{"a domain the save would refuse", "/proxy-hosts/_parse", "application/yaml", "name: app\ndomains: ['app.example.com:8443']\nupstream: {scheme: http, host: 192.0.2.10, port: 80}\n", 200, "app", false, "must be a hostname"},
 		{"other kind", "/certificates/_parse", "application/yaml", "name: wild\ntype: custom\ndomains: ['*.example.com']\ncustom: {certFile: c.pem, keyFile: k.pem}\n", 200, "wild", true, ""},
 	}
 	for _, tc := range tests {

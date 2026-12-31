@@ -16,6 +16,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Rake-Pro/go-proxy-manager/internal/netguard"
 )
 
 // Certificate types.
@@ -503,6 +505,10 @@ func IsTruthyConfig(v string) bool {
 // re-pointed later); the runtime guard on the shared outbound HTTP client
 // refuses a link-local destination post-DNS, which is what closes the rebinding
 // case. This is the write-time half of that pair.
+//
+// It also runs when a stored config loads, where a refusal keeps gpm from
+// starting, so the rules added later are not in it: see
+// DNSProvider.urlIssues (refused on write, warned about when stored).
 func ValidateOutboundBaseURL(field, raw string, allowLocal bool) error {
 	return checkOutboundBaseURL(field, raw, allowLocal, true)
 }
@@ -512,9 +518,92 @@ func ValidateOutboundBaseURL(field, raw string, allowLocal bool) error {
 // no error ever contains the value or any part of it, since the URL can carry
 // a credential (user info, a query key) and the error reaches the
 // certificate's last error, notifications and logs. ValidateOutboundBaseURL
-// may echo the value: at write time it is what the caller just sent.
+// may show the scheme and host (RedactURL). It also refuses what checkOutboundHost refuses.
 func ValidateResolvedOutboundURL(field, raw string, allowLocal bool) error {
-	return checkOutboundBaseURL(field, raw, allowLocal, false)
+	if err := checkOutboundBaseURL(field, raw, allowLocal, false); err != nil {
+		return err
+	}
+	return checkOutboundHost(field, raw, allowLocal)
+}
+
+// checkOutboundHost refuses two spellings checkOutboundBaseURL lets through:
+// a URL with no host ("http://:8080/"), which connects to gpm's own host like a
+// loopback literal, and an IPv6 literal that embeds a link-local address
+// (NAT64, 6to4, IPv4-compatible). No error contains the value.
+func checkOutboundHost(field, raw string, allowLocal bool) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || allowLocal {
+		return nil // allowLocal: the dial guard still refuses link-local
+	}
+	switch host := u.Hostname(); {
+	case host == "":
+		return fmt.Errorf("%s: names no host, so it points at gpm's own host; set config.allowInsecureLocal: \"true\" if the service really runs beside gpm", field)
+	case netguard.IsLinkLocalLiteral(host):
+		return fmt.Errorf("%s: points at an address that embeds a link-local one, which is the cloud metadata range and never a DNS provider", field)
+	}
+	return nil
+}
+
+// urlConfigKey is the config key holding the URL gpm sends the provider's
+// credentials to, or "" for a provider without one.
+func (p DNSProvider) urlConfigKey() string {
+	switch p.Provider {
+	case DNSProviderACMEDNS:
+		return "baseURL"
+	case DNSProviderWebhook:
+		return "url"
+	}
+	return ""
+}
+
+// urlIssues checks a literal URL for what a write is refused for although a
+// stored config with it loads: no host, an embedded link-local literal, the
+// name localhost without allowInsecureLocal, and (acme-dns; the webhook solver
+// never accepted it) user info. The first two the solver refuses as well, the
+// others keep working for now. A placeholder is checked when the solver
+// resolves it.
+func (p DNSProvider) urlIssues() []FieldIssue {
+	key := p.urlConfigKey()
+	if key == "" || p.Config[key].IsPlaceholder() {
+		return nil
+	}
+	const (
+		unusable   = "every DNS-01 challenge through this provider fails until it is changed"
+		deprecated = "the stored value still works, but this form is deprecated and will be refused"
+	)
+	raw := string(p.Config[key])
+	owner := fmt.Sprintf("dns provider %q", p.Name)
+	field := owner + ": config." + key
+	var out []FieldIssue
+	add := func(text, stored string) {
+		// The text is part of the compared value, so a write that gives an
+		// unchanged URL a second problem is still refused.
+		out = append(out, FieldIssue{Owner: owner, Field: "config." + key, Value: text + "\n" + raw, text: text, stored: stored})
+	}
+	// A placeholder flag has no value yet; it is read when the solver is built.
+	flag := p.Config["allowInsecureLocal"]
+	allowLocal := flag.IsPlaceholder() || IsTruthyConfig(string(flag))
+	if err := checkOutboundHost(field, raw, allowLocal); err != nil {
+		add(err.Error(), unusable)
+	}
+	if !allowLocal && IsLocalhostURL(raw) {
+		add(field+": points at localhost; set config.allowInsecureLocal: \"true\" if the service really runs beside gpm", deprecated)
+	}
+	if p.Provider == DNSProviderACMEDNS && HasURLUserInfo(raw) {
+		add(field+": must not contain user info (user:password@); the acme-dns account goes in config.username and config.password", deprecated)
+	}
+	return out
+}
+
+// IsLocalhostURL reports whether raw is a URL whose host is the name localhost,
+// in any case and with or without a trailing dot.
+func IsLocalhostURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Hostname() == "" {
+		return false
+	}
+	_, err = netip.ParseAddr(u.Hostname())
+	return err != nil && netguard.IsLocalHost(u.Hostname())
 }
 
 func checkOutboundBaseURL(field, raw string, allowLocal, echo bool) error {
@@ -523,7 +612,7 @@ func checkOutboundBaseURL(field, raw string, allowLocal, echo bool) error {
 		if !echo {
 			return fmt.Errorf("%s: is not an http or https URL (the value is not shown, it may hold a credential)", field)
 		}
-		return fmt.Errorf("%s: must be an http or https URL, got %q", field, raw)
+		return fmt.Errorf("%s: must be an http or https URL, got %q", field, RedactURL(raw))
 	}
 	host := u.Hostname()
 	addr, err := netip.ParseAddr(host) // keeps a zone, which net.ParseIP would reject
@@ -555,20 +644,15 @@ func checkOutboundBaseURL(field, raw string, allowLocal, echo bool) error {
 // shared outbound client refuses at connect time whatever the validation said:
 // a link-local unicast or multicast address (refuseLinkLocal on
 // webhook.NewSecureClient in internal/webhook/webhook.go, the client of the
-// acme-dns and webhook DNS solvers). An IPv4-mapped IPv6 literal is checked as
-// the IPv4 address it is dialed as. The guard refuses nothing else, so neither
-// does this.
+// acme-dns and webhook DNS solvers). It is the guard's own rule (netguard), so an
+// IPv6 literal that embeds a link-local address counts. The guard refuses
+// nothing else, so neither does this.
 func dialRefusedHost(raw string) (string, bool) {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil {
 		return "", false
 	}
-	addr, err := netip.ParseAddr(u.Hostname())
-	if err != nil {
-		return "", false
-	}
-	addr = addr.Unmap()
-	return u.Hostname(), addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast()
+	return u.Hostname(), netguard.IsLinkLocalLiteral(u.Hostname())
 }
 
 // HasURLUserInfo reports whether raw parses as a URL with user info

@@ -574,6 +574,38 @@ func refuseConnect(w http.ResponseWriter, r *http.Request) bool {
 	return true
 }
 
+// maxTargetBytes is the live settings.requestLimits.maxTargetBytes; 0 (the
+// default) sets no limit and costs one atomic load per request.
+var maxTargetBytes atomic.Int64
+
+// SetRequestLimits installs settings.requestLimits. A change applies to the
+// next request.
+func SetRequestLimits(l *model.RequestLimitsSettings) {
+	if l == nil {
+		maxTargetBytes.Store(0)
+		return
+	}
+	maxTargetBytes.Store(int64(l.MaxTargetBytes))
+}
+
+// denyTarget is the access log's deny reason (and the denial counter's label)
+// for a request target over requestLimits.maxTargetBytes.
+const denyTarget = "uri-too-long"
+
+// limitTarget answers a request target over requestLimits.maxTargetBytes with
+// 414, before the in-flight count, routing and every tier. RequestURI is the
+// target as the client sent it on HTTP/1.1 and the :path on HTTP/2.
+func limitTarget(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if limit := maxTargetBytes.Load(); limit > 0 && int64(len(r.RequestURI)) > limit {
+			countDenial(r, denyTarget)
+			http.Error(w, http.StatusText(http.StatusRequestURITooLong), http.StatusRequestURITooLong)
+			return
+		}
+		next(w, r)
+	}
+}
+
 func (s *Server) dispatchHTTP(w http.ResponseWriter, r *http.Request) {
 	if refuseConnect(w, r) {
 		return
