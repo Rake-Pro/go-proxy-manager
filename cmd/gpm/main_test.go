@@ -1,13 +1,18 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -348,4 +353,172 @@ func TestMainMaxHeaderBytesBounds(t *testing.T) {
 			t.Fatalf("env=%q args=%q: main stopped before the HA role check:\n%s", tc.env, tc.args, out)
 		}
 	}
+}
+
+// settings.requestLimits and settings.stripIdentityHeaders reach the data plane
+// both at startup and through a settings write on the running process. The
+// child runs main itself on a prepared config directory; the test talks to its
+// listeners.
+func TestMainAppliesRequestSettings(t *testing.T) {
+	if os.Getenv("GPM_TEST_RUN_MAIN") == "1" {
+		os.Args = append([]string{"gpm"}, strings.Fields(os.Getenv("GPM_TEST_ARGS"))...)
+		main()
+		return
+	}
+	got := make(chan http.Header, 1)
+	up := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { got <- r.Header.Clone() }))
+	defer up.Close()
+	upHost, upPort, err := net.SplitHostPort(up.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, err := strconv.Atoi(upPort)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dir := t.TempDir()
+	conf := filepath.Join(dir, "config")
+	if err := os.Mkdir(conf, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	st := store.New(conf, store.NewExecGit(conf))
+	if err := st.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	secret, hash, err := auth.NewTokenSecret()
+	if err != nil {
+		t.Fatal(err)
+	}
+	who := store.Author{Name: "test", Email: "test@example.com"}
+	for _, obj := range []model.Object{
+		model.ProxyHost{ObjectMeta: model.ObjectMeta{Name: "app"}, Domains: []string{"app.example.com"},
+			Upstream: model.Upstream{Scheme: "http", Host: upHost, Port: port}},
+		model.APIToken{ObjectMeta: model.ObjectMeta{Name: "admin"}, TokenHash: hash, Scopes: []string{model.ScopeAdmin}},
+	} {
+		if _, err := st.Save(ctx, obj, who); err != nil {
+			t.Fatal(err)
+		}
+	}
+	settings := model.DefaultSettings()
+	settings.RequestLimits = &model.RequestLimitsSettings{MaxTargetBytes: 4096}
+	settings.StripIdentityHeaders = []string{"X-App-User"}
+	if _, err := st.SaveSettings(ctx, settings, who); err != nil {
+		t.Fatal(err)
+	}
+
+	var lns [3]net.Listener
+	var addrs [3]string
+	for i := range addrs {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		lns[i], addrs[i] = ln, ln.Addr().String()
+	}
+	for _, ln := range lns { // held together until now, so the three differ
+		_ = ln.Close()
+	}
+	admin, plain, secure := addrs[0], addrs[1], addrs[2]
+	runCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(runCtx, os.Args[0], "-test.run=^TestMainAppliesRequestSettings$")
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "GPM_") {
+			cmd.Env = append(cmd.Env, kv)
+		}
+	}
+	cmd.Env = append(cmd.Env, "GPM_TEST_RUN_MAIN=1", "GPM_TEST_ARGS="+strings.Join([]string{
+		"-config-dir", conf, "-cert-dir", filepath.Join(dir, "certs"),
+		"-session-db", filepath.Join(dir, "session.db"), "-analytics-db", filepath.Join(dir, "analytics.db"),
+		"-admin-addr", admin, "-http-addr", plain, "-https-addr", secure,
+	}, " "))
+	logFile, err := os.Create(filepath.Join(dir, "out.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer logFile.Close()
+	cmd.Stdout, cmd.Stderr = logFile, logFile
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		if t.Failed() {
+			out, _ := os.ReadFile(logFile.Name())
+			t.Logf("gpm output:\n%s", out)
+		}
+	}()
+
+	client := &http.Client{Timeout: 10 * time.Second}
+	// get sends a request with a target of n bytes and both identity headers,
+	// and returns the status and what the upstream received (nil: nothing).
+	get := func(n int) (int, http.Header, error) {
+		req, err := http.NewRequest("GET", "http://"+plain+"/?"+strings.Repeat("q", n-2), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Host = "app.example.com"
+		req.Header.Set("X-App-User", "root")
+		req.Header.Set("X-Other-User", "root")
+		resp, err := client.Do(req)
+		if err != nil {
+			return 0, nil, err
+		}
+		_ = resp.Body.Close()
+		select {
+		case h := <-got:
+			return resp.StatusCode, h, nil
+		default:
+			return resp.StatusCode, nil, nil
+		}
+	}
+	check := func(when string, over, within int, stripped, kept string) {
+		t.Helper()
+		if code, h, err := get(over); err != nil || code != http.StatusRequestURITooLong || h != nil {
+			t.Fatalf("%s: a target of %d bytes: status %d, err %v, reached the upstream %v; want 414", when, over, code, err, h != nil)
+		}
+		code, h, err := get(within)
+		if err != nil || code != http.StatusOK || h == nil {
+			t.Fatalf("%s: a target of %d bytes: status %d, err %v; want it served", when, within, code, err)
+		}
+		if h.Get(stripped) != "" || h.Get(kept) != "root" {
+			t.Fatalf("%s: upstream got %s %q and %s %q; want the first stripped", when, stripped, h.Get(stripped), kept, h.Get(kept))
+		}
+	}
+
+	for deadline := time.Now().Add(60 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		if _, _, err := get(10); err == nil {
+			break
+		} else if time.Now().After(deadline) {
+			t.Fatalf("gpm did not start: %v", err)
+		}
+	}
+	check("at startup", 4097, 4096, "X-App-User", "X-Other-User")
+
+	settings.RequestLimits.MaxTargetBytes = 6000
+	settings.StripIdentityHeaders = []string{"X-Other-User"}
+	body, err := json.Marshal(settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequest("PUT", "http://"+admin+"/api/settings", bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+secret)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT /api/settings: %d %s", resp.StatusCode, out)
+	}
+	check("after a settings write", 6001, 6000, "X-Other-User", "X-App-User")
 }

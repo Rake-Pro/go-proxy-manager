@@ -78,8 +78,9 @@ discovery, git-backed config, a REST API and a web UI, in one static binary.
   every change a commit, with full referential validation and revert scoped to
   one object or the whole tree.
 - **API, UI and observability.** An embedded SPA and an OpenAPI-described REST
-  API, structured logging with an optional access log, opt-in Prometheus metrics,
-  a fleet health endpoint, and ntfy, Discord or webhook notifications.
+  API, structured logging with an optional access log that can leave out the
+  secret part of a path, opt-in Prometheus metrics, a fleet health endpoint, and
+  ntfy, Discord or webhook notifications.
 - **Traffic analytics.** An in-process collector (off by default) feeds an
   Analytics view: requests, denied and threat-signature counts, countries,
   denial reasons, hosts and top clients for 1 h to 30 d, filtered by host and by

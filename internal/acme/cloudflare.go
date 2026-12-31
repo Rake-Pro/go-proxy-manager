@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Rake-Pro/go-proxy-manager/internal/model"
 )
 
 // CloudflareSolver implements DNSSolver against the Cloudflare API v4, managing
@@ -50,7 +52,7 @@ func NewCloudflareSolver(apiToken string, opts ...CloudflareOption) (*Cloudflare
 	s := &CloudflareSolver{
 		apiToken:   apiToken,
 		baseURL:    "https://api.cloudflare.com/client/v4",
-		httpClient: &http.Client{Timeout: 30 * time.Second},
+		httpClient: &http.Client{Timeout: 30 * time.Second, Transport: guardedTransport},
 		zoneIDs:    map[string]string{},
 	}
 	for _, opt := range opts {
@@ -112,7 +114,7 @@ func (s *CloudflareSolver) do(ctx context.Context, method, urlStr string, body a
 
 	resp, err := s.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("cloudflare: %s %s: %w", method, urlStr, err)
+		return nil, fmt.Errorf("cloudflare: %s %s: %w", method, urlStr, model.RedactURLError(err))
 	}
 	defer resp.Body.Close()
 

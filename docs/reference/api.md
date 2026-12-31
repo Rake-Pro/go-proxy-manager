@@ -101,6 +101,19 @@ A list with no counterpart, and the single rename at its level when its paired l
 | Renaming a user | Needs a password: the stored hash belongs to the old name. |
 | Not affected | The backup archive (`GET /backup`) and the config files in git keep the real hashes: a restore must reproduce working credentials. |
 
+## Unknown keys in a request body
+
+| Request | A key gpm does not know |
+|---|---|
+| `PUT /api/settings` | `400` naming every unknown key by its path (at most ten), at any depth: `{"error": "ingressDiscovery.template.auth: unknown field"}`. Nothing is written. |
+| Every other write | Dropped; the write goes through without it. The object in the reply shows what was stored. |
+
+- **Read, change, write back works.** No key that `GET /api/settings` returns is
+  refused.
+- **Map keys are not checked.** Header names in `securityHeaders`, profile names
+  and error page codes are data; the values under them are checked.
+- **Letter case is ignored**, as in the rest of the API.
+
 ## Previewing and importing objects
 
 Two calls on every config kind let a client show the committed YAML before a
@@ -129,7 +142,10 @@ commit, no reload, no webhook, no `X-Config-Commit` header.
 - **`_parse` validation.** The kind's own decode rules apply (inline basic-auth
   passwords come back hashed). A document that decodes but fails the object's
   own validation is still a `200` with `valid: false` and the message in
-  `error`; references to other objects are checked by the save or a dry run.
+  `error`. That includes the
+  [domain](../concepts/config-model.md#domains-are-exclusive) and
+  [address](../concepts/config-model.md#addresses-are-checked-by-syntax) syntax a
+  save refuses; references to other objects are checked by the save or a dry run.
 - **`_parse` refusals.** Wrong `Content-Type` is `415`. Invalid YAML, a
   document that is not a mapping, more than one document, or a body over 1 MiB
   is `400`.

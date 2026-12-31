@@ -118,12 +118,22 @@ construction: the double-submit token defends against *ambient* browser
 credentials, and a bearer header is never attached automatically. Last-use is
 tracked in memory only: persisting it would turn every API call into a git commit.
 
+**Outbound guard** (`internal/netguard`). One dial-time rule, shared by the
+integration clients (ACME, DNS-01 solvers, DNS sync, webhooks, notifications,
+access-list sources, the bouncer, discovery), refuses link-local destinations
+after name resolution, including IPv4 ones embedded in an IPv6 address. Proxied
+traffic and OIDC providers do not go through it. The package imports
+the standard library only, so `internal/model` applies the same rule to address
+literals; every client on either side is listed in
+[Hardening](../operations/hardening.md#link-local-destinations).
+
 **DNS sync** (`internal/dnssync`). An optional reconciler that publishes CNAMEs
 for the proxy hosts that opted in (`dns.lanDirect` / `dns.publicCname`), into a
 local Pi-hole v6 resolver and/or the authoritative Cloudflare zone. It follows the
 webhook dispatcher's shape (live settings read on every run, non-blocking
 triggers, a hardened HTTP client that never follows redirects and refuses
-link-local destinations at connect time), with two additions. Reconcile is
+link-local destinations at connect time; `dnsSync.pihole.tls` replaces the
+certificate checks with the upstream certificate pin), with two additions. Reconcile is
 **full-state**: the desired set is recomputed from the whole config and compared
 against what the backend actually holds, so out-of-band drift is repaired in both
 directions. And deletion is **ledger-gated**: gpm removes only records it recorded
@@ -340,9 +350,11 @@ time, and the objects it names (host level and per location) are cross-checked
 again on every object write, delete, revert and restore, with the reference
 rules a proxy host is held to, so none of them can leave a template naming an
 object that is missing or unusable. A stored config already in that state still
-loads, with a config warning; object writes on it are accepted and a settings
-write must fix the reference, and while the stored state fails the check it is
-off for object writes, reverts and restores. A stored host is compared with its
+loads, with a config warning, and takes every write that adds no further
+reference error. An SSO-only admin login is held to the same check
+(`checkSettingsRefs` in `internal/store`): a write may not create a state in
+which no listed identity provider can sign anyone in, judged by the conditions
+the authenticator applies. A stored host is compared with its
 profile on every field the profile stamps (the upstream for Ingress discovery,
 TLS, `timeouts`, `robotsNoIndex`, the chain and the header policy), which decides
 whether a host whose source cannot be derived is frozen or disabled. When the
@@ -459,7 +471,12 @@ load per request and nothing else. That switch is also what makes access
 logging a live toggle: `PUT /api/logs` (admin scope) swaps the observed chain
 in or out at runtime with no listener restart, in-flight requests finishing on
 the chain they started with; the toggle is never persisted, so a restart
-reverts to `-access-log`. Subsystems
+reverts to `-access-log`. The observe wrapper records a request in a deferred
+step, so one whose handler is aborted (`http.ErrAbortHandler`) is recorded too,
+and it applies the host's `accessLog.redactPaths` before the path reaches the
+buffer, the log line or the analytics collector. The entries of disabled hosts
+stay in a lookup of their own for this step alone, so the `404` their clients
+get is redacted as well. Subsystems
 that already track their own state (ACME expiry and renewal failures, the DNS
 and Ingress reconcilers' run/success timestamps and counts) are read at scrape
 time through pull collectors wired in `cmd/gpm`, so nothing is mirrored into a
@@ -918,7 +935,7 @@ go through the shared per-host denial counter.
 - **Two sources.** A `type: path-block` middleware a host or location references, and `settings.pathBlock`, the fleet list. The fleet list is installed with `SetPathBlock` and compiled into each proxy host's chain at the next router build, unless the host sets `pathBlock: off`. The synthesized admin edge host (`settings.adminEdge`) is not covered by the fleet list, but a `path-block` middleware named in `adminEdge.middlewares` applies to it, and a hand-written proxy host that fronts the admin panel is covered like any other.
 - **Position.** The fleet list is outermost among the path-block steps, then the referenced middlewares, all just inside the rate limit and ahead of the access list, bouncer and auth. A blocked request never reaches an auth subrequest, a sign-in redirect or the upstream, and spends rate-limit budget like any other request.
 - **Exemption and denial.** `allowFrom` resolves `@list` entries through the same first-match exemption a rate limit uses. A hit is counted with the denial reason `path-block` and rendered through the host's error pages.
-- **References.** A settings write whose `pathBlock.allowFrom` names a missing access list is always refused. An object write that would leave such a reference dangling (deleting the list) is refused too, unless the stored state already fails the check, in which case it is accepted with a warning so the state can be repaired.
+- **References.** A settings write whose `pathBlock.allowFrom` names a missing access list is always refused. An object write that would leave such a reference dangling (deleting the list) is refused too. A stored state that already fails the check takes writes that add no further reference error, so it can be repaired.
 
 **A reference that resolves to nothing fails the host closed.** If a host (or one
 of its locations) names a middleware or access list that does not exist in the
@@ -950,7 +967,9 @@ effect of this defence in depth.
 - **Identity-header stripping.** Headers that carry an asserted identity are
   stripped from any untrusted peer before the request reaches a backend, so a
   direct client cannot forge an identity. Forward-auth and auth-request handlers
-  re-strip their own header sets as a second layer.
+  re-strip their own header sets as a second layer. The built-in names are in
+  [Request pipeline](request-pipeline.md#identity-headers);
+  `settings.stripIdentityHeaders` adds to them fleet-wide.
 - **Network exemptions are explicit and IP-rooted, and only as good as
   `trustedProxies`.** A middleware's `allowFrom` (rate limit, guard, path block, bouncer,
   `auth-request` and `client-cert` auth) is evaluated against the derived client
@@ -1041,6 +1060,7 @@ internal/store/     git-backed config store
 internal/dataplane/ TLS, routing, middleware chain, reverse proxy
 internal/acme/      ACME issuance + renewal (DNS-01 solvers, HTTP-01 tokens)
 internal/dnssync/   Pi-hole / Cloudflare DNS record reconciler
+internal/netguard/  link-local rule shared by the outbound clients
 internal/auth/      sessions, OIDC, forward-auth, role mapping
 internal/oidc/      OIDC client (discovery, PKCE, token verification)
 internal/api/       REST API

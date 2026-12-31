@@ -1,8 +1,10 @@
 package model
 
 import (
+	"errors"
 	"fmt"
 	"net/url"
+	"slices"
 )
 
 // Identity provider types.
@@ -93,6 +95,57 @@ type RoleMapping struct {
 	AllowDefaultAdmin bool `json:"allowDefaultAdmin,omitempty" yaml:"allowDefaultAdmin,omitempty"`
 }
 
+// RoleFor returns the local role the mapping gives a user in groups: "admin",
+// "user" or "" (no access). AdminGroups win over UserGroups; with no match
+// DefaultRole applies. A nil mapping gives nobody a role. It is the one place
+// the rule lives: auth.MapRole and GrantsRole both call it.
+func (rm *RoleMapping) RoleFor(groups []string) string {
+	if rm == nil {
+		return ""
+	}
+	in := func(g string) bool { return slices.Contains(groups, g) }
+	switch {
+	case slices.ContainsFunc(rm.AdminGroups, in):
+		return "admin"
+	case slices.ContainsFunc(rm.UserGroups, in):
+		return "user"
+	case rm.DefaultRole == "admin" || rm.DefaultRole == "user":
+		return rm.DefaultRole
+	}
+	return ""
+}
+
+// GrantsRole reports whether any user at all can get a role from the mapping.
+func (rm *RoleMapping) GrantsRole() bool {
+	return rm != nil && rm.RoleFor(slices.Concat(rm.AdminGroups, rm.UserGroups)) != ""
+}
+
+// AdminLoginClientError reports why a panel sign-in through p cannot start,
+// whatever user comes. The authenticator refuses the sign-in with it, and
+// AdminLoginError builds on it, so the two cannot drift.
+func (p IdentityProvider) AdminLoginClientError(externalBaseURL string) error {
+	if p.Type != IdPTypeOIDC || p.OIDC == nil {
+		return fmt.Errorf("identity provider %q is not OIDC", p.Name)
+	}
+	if externalBaseURL == "" {
+		return errors.New("externalBaseURL must be configured for OIDC login")
+	}
+	return nil
+}
+
+// AdminLoginError reports why nobody can sign in to the panel through p as
+// configured, or nil. It knows the config only: whether the issuer answers and
+// the client secret resolves is known when a sign-in is tried.
+func (p IdentityProvider) AdminLoginError(externalBaseURL string) error {
+	if err := p.AdminLoginClientError(externalBaseURL); err != nil {
+		return err
+	}
+	if !p.RoleMapping.GrantsRole() {
+		return errors.New("its roleMapping gives no user a role (set roleMapping.adminGroups)")
+	}
+	return nil
+}
+
 // IdentityProvider is a first-class auth source. One IdP can drive admin-panel
 // login and also gate proxy hosts when referenced from an auth middleware.
 type IdentityProvider struct {
@@ -135,7 +188,7 @@ func (p IdentityProvider) Validate() error {
 		}
 		u, err := url.Parse(p.AuthRequest.OutpostURL)
 		if err != nil || u.Scheme != "http" && u.Scheme != "https" || u.Host == "" {
-			return fmt.Errorf("identity provider %q: authRequest.outpostURL: must be an http(s) URL with a host, got %q", p.Name, p.AuthRequest.OutpostURL)
+			return fmt.Errorf("identity provider %q: authRequest.outpostURL: must be an http(s) URL with a host, got %q", p.Name, RedactURL(p.AuthRequest.OutpostURL))
 		}
 		if pp := p.AuthRequest.PathPrefix; pp != "" && pp[0] != '/' {
 			return fmt.Errorf("identity provider %q: authRequest.pathPrefix: must start with /, got %q", p.Name, pp)

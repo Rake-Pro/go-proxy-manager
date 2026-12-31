@@ -317,6 +317,7 @@ func main() {
 	dataplane.SetTrustedProxies(settings.TrustedProxies)
 	// Optional per-client in-flight request limit; nil (the default) sets none.
 	dataplane.SetClientLimits(settings.ClientLimits)
+	dataplane.SetRequestLimits(settings.RequestLimits)
 	if adminEdgeHopUntrusted(settings, *adminAddr) {
 		log.Warn().Msg("settings.adminEdge is enabled but settings.trustedProxies does not cover the loopback hop to the admin listener: every request through the edge shares one client address for the local-login lockout; add 127.0.0.1/32 and ::1/128 to settings.trustedProxies")
 	}
@@ -343,6 +344,7 @@ func main() {
 	// Settings-level default response-header strip list, installed for the same
 	// reason: buildRouter unions it into each proxy host's effective list.
 	dataplane.SetStripResponseHeaders(settings.StripResponseHeaders)
+	dataplane.SetStripIdentityHeaders(settings.StripIdentityHeaders)
 
 	// Settings-level path block list, installed for the same reason: buildRouter
 	// wraps it around every proxy host that has not opted out.
@@ -463,6 +465,7 @@ func main() {
 		// build picks up the new set (see the initial load).
 		dataplane.SetTrustedProxies(st2.TrustedProxies)
 		dataplane.SetClientLimits(st2.ClientLimits)
+		dataplane.SetRequestLimits(st2.RequestLimits)
 		// Same reasoning as the initial load: compile the settings-level error
 		// pages before the data plane, so a template that fails to parse fails
 		// the whole reload with a clear message rather than serving half of a
@@ -475,6 +478,7 @@ func main() {
 		// buildRouter composes each host's set from the new default.
 		dataplane.SetSecurityHeaders(st2.SecurityHeaders)
 		dataplane.SetStripResponseHeaders(st2.StripResponseHeaders)
+		dataplane.SetStripIdentityHeaders(st2.StripIdentityHeaders)
 		dataplane.SetPathBlock(st2.PathBlock)
 		// Fleet-wide maintenance, applied BEFORE the compile like every other
 		// settings-level switch above: turning it on takes the edge out of service

@@ -104,7 +104,7 @@ func TestValidationErrorsLeadWithFieldPath(t *testing.T) {
 		{
 			name:     "settings error has no object prefix",
 			err:      Settings{ExternalBaseURL: "not a url", AdminAuth: AdminAuthSettings{LocalLoginEnabled: true}}.Validate(),
-			wantMsg:  `externalBaseURL: must be an absolute URL, got "not a url"`,
+			wantMsg:  `externalBaseURL: must be an absolute URL, got "(redacted URL)"`,
 			wantPath: "externalBaseURL",
 		},
 	}

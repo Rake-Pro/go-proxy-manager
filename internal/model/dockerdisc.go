@@ -351,10 +351,10 @@ func (d DockerDiscoverySettings) Validate() error {
 	if d.Host != "" {
 		u, err := url.Parse(d.Host)
 		if err != nil || u.Host == "" || (u.Scheme != "tcp" && u.Scheme != "http" && u.Scheme != "https") {
-			return fmt.Errorf("dockerDiscovery.host: must be an absolute tcp:// or https:// URL (e.g. tcp://socket-proxy:2375), got %q", d.Host)
+			return fmt.Errorf("dockerDiscovery.host: must be an absolute tcp:// or https:// URL (e.g. tcp://socket-proxy:2375), got %q", RedactURL(d.Host))
 		}
 		if u.Scheme != "https" && (d.TLSCert != "" || d.TLSKey != "") {
-			return fmt.Errorf("dockerDiscovery.tlsCert: tlsCert/tlsKey need an https:// host; %q is plaintext", d.Host)
+			return fmt.Errorf("dockerDiscovery.tlsCert: tlsCert/tlsKey need an https:// host; %q is plaintext", RedactURL(d.Host))
 		}
 	} else if d.Socket != "" && !strings.HasPrefix(d.Socket, "/") {
 		return fmt.Errorf("dockerDiscovery.socket: must be an absolute path, got %q", d.Socket)

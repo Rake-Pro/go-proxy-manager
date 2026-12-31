@@ -15,6 +15,7 @@ import (
 
 	"github.com/Rake-Pro/go-proxy-manager/internal/discovery"
 	"github.com/Rake-Pro/go-proxy-manager/internal/model"
+	"github.com/Rake-Pro/go-proxy-manager/internal/netguard"
 	"github.com/rs/zerolog/log"
 )
 
@@ -782,6 +783,7 @@ func derive(ct Container, conf model.DockerDiscoverySettings) (string, model.Pro
 		AccessLists:       append([]string(nil), tmpl.AccessLists...),
 		AccessListsMode:   tmpl.AccessListsMode,
 		PathBlock:         tmpl.PathBlock,
+		AccessLog:         tmpl.AccessLog.Clone(),
 	}
 	if len(tmpl.StripResponseHeaders) > 0 {
 		host.StripResponseHeaders = append([]string(nil), tmpl.StripResponseHeaders...)
@@ -984,11 +986,11 @@ func containerIP(ct Container, conf model.DockerDiscoverySettings) (string, erro
 }
 
 // linkLocalIP reports a link-local unicast address (169.254.0.0/16,
-// fe80::/10). It is only reachable on the link the container sits on, so it is
-// refused unless dockerDiscovery.allowLinkLocal is set.
+// fe80::/10), or an IPv6 address embedding one. It is only reachable on the
+// link the container sits on, so it is refused unless
+// dockerDiscovery.allowLinkLocal is set.
 func linkLocalIP(s string) bool {
-	ip := net.ParseIP(s)
-	return ip != nil && ip.IsLinkLocalUnicast()
+	return netguard.IsLinkLocalLiteral(s)
 }
 
 // usableContainerIP reports whether a reported container address parses and

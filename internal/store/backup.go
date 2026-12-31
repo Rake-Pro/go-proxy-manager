@@ -163,6 +163,7 @@ func (s *Store) Restore(ctx context.Context, archive []byte, author Author) (str
 	if err != nil {
 		return "", fmt.Errorf("restore: snapshot %v: %w", preservedOnRevert, err)
 	}
+	modes := s.treeModes()
 	ignored := 0
 	for rel := range files {
 		for _, d := range preservedOnRevert {
@@ -172,16 +173,16 @@ func (s *Store) Restore(ctx context.Context, archive []byte, author Author) (str
 		}
 	}
 
+	if ctx, err = s.startWrite(ctx); err != nil {
+		return "", err
+	}
+	undo := func() { s.rollbackTree(ctx, head, preserved, modes) }
 	if err := s.replaceConfigFiles(files); err != nil {
-		if head != "" {
-			_ = s.git.RestoreTree(ctx, head)
-		}
+		undo()
 		return "", err
 	}
 	if err := s.writeDirs(preserved); err != nil {
-		if head != "" {
-			_ = s.git.RestoreTree(ctx, head)
-		}
+		undo()
 		return "", fmt.Errorf("restore: preserve %v: %w", preservedOnRevert, err)
 	}
 	if ignored > 0 {
@@ -190,24 +191,18 @@ func (s *Store) Restore(ctx context.Context, archive []byte, author Author) (str
 	}
 	restored, restoredSettings, err := s.loadLocked()
 	if err != nil {
-		if head != "" {
-			_ = s.git.RestoreTree(ctx, head)
-		}
+		undo()
 		return "", fmt.Errorf("restore refused, archive does not validate: %w", err)
 	}
 	if err := s.checkGeoAvailable(restored); err != nil {
 		// The archive carries a geo rule with no database to evaluate it: undo
 		// and refuse, so the fail-closed contract holds at the write boundary too.
-		if head != "" {
-			_ = s.git.RestoreTree(ctx, head)
-		}
+		undo()
 		return "", fmt.Errorf("restore refused: %w", err)
 	}
 	// Same for an archive whose hosts collide with its own adminEdge block.
 	if err := checkAdminEdge(restored, restoredSettings); err != nil {
-		if head != "" {
-			_ = s.git.RestoreTree(ctx, head)
-		}
+		undo()
 		return "", fmt.Errorf("restore refused: %w", err)
 	}
 	// Mirror the Save/SaveSettings no-literal-secrets guard at the restore
@@ -215,23 +210,18 @@ func (s *Store) Restore(ctx context.Context, archive []byte, author Author) (str
 	// and into permanent git history, bypassing the ${ENV:}/${FILE:} contract.
 	lits := append(model.LiteralSecrets(restored), model.LiteralSecrets(restoredSettings)...)
 	if len(lits) > 0 {
-		if head != "" {
-			_ = s.git.RestoreTree(ctx, head)
-		}
+		undo()
 		return "", fmt.Errorf("restore refused, archive carries literal secret(s): %v; use ${ENV:...} or ${FILE:...} placeholders", lits)
 	}
 	if err := s.checkRestoredLocked(restored, restoredSettings, cur, curSettings, curErr); err != nil {
-		if head != "" {
-			_ = s.git.RestoreTree(ctx, head)
-		}
+		undo()
 		return "", fmt.Errorf("restore refused: %w", err)
 	}
-	sha, err := s.git.CommitAll(ctx, "Restore configuration from archive", author)
+	s.applyModes(modes, true)
+	sha, err := s.commitLocked(ctx, "Restore configuration from archive", author)
 	if err != nil {
 		// Never leave the restored tree uncommitted for a later write to sweep in.
-		if head != "" {
-			_ = s.git.RestoreTree(ctx, head)
-		}
+		undo()
 		return "", err
 	}
 	return sha, nil

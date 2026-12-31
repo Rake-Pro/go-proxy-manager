@@ -408,6 +408,11 @@ func (op *testOP) logout(w http.ResponseWriter, r *http.Request) {
 	}
 	op.mu.Unlock()
 	http.SetCookie(w, &http.Cookie{Name: opSessionCookie, Value: "", Path: "/", MaxAge: -1})
+	// RP-initiated logout: back to the relying party.
+	if to := r.URL.Query().Get("post_logout_redirect_uri"); to != "" {
+		http.Redirect(w, r, to, http.StatusFound)
+		return
+	}
 	_, _ = w.Write([]byte("signed out"))
 }
 

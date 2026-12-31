@@ -77,6 +77,7 @@ nav:
           - Block scanner paths: how-to/block-scanner-paths.md
       - Automation:
           - DNS sync: how-to/dns-sync.md
+          - DNS sync to a Pi-hole over pinned HTTPS: how-to/pihole-certificate-pin.md
           - Kubernetes Ingress discovery: how-to/expose-k8s-ingress.md
           - Docker container discovery: how-to/docker-discovery.md
           - Remote access-list sources: how-to/access-list-sources.md
@@ -105,6 +106,7 @@ nav:
               - Admin authentication: reference/config/settings/admin-auth.md
               - Trusted proxies: reference/config/settings/trusted-proxies.md
               - Client limits: reference/config/settings/client-limits.md
+              - Request limits: reference/config/settings/request-limits.md
               - TLS: reference/config/settings/tls.md
               - Security headers: reference/config/settings/security-headers.md
               - Path block list: reference/config/settings/path-block.md

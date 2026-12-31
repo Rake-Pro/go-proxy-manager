@@ -231,7 +231,7 @@ func TestAccessLogsSurfaceDenyReason(t *testing.T) {
 		"${e.deny ? ` <span class=\"chip kind cyan\" title=\"${esc('Refused by ' + e.deny)}\">${esc(e.deny)}</span>` : ''}",
 	)
 	exp := jsRegion(t, js, "function exportLogs(fmt) {", "\n  }")
-	requireAll(t, "CSV export", exp, ".concat(['source', 'deny']);")
+	requireAll(t, "CSV export", exp, ".concat(['source', 'deny', 'cutShort']);")
 }
 
 // The client-side glob check mirrors model.globClassHasUpper, including the

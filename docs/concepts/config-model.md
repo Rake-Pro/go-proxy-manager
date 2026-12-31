@@ -186,6 +186,61 @@ change that disables the old one.
   state that holds such a domain is accepted and logs a warning, so a rollback
   is never blocked by it.
 
+## Addresses are checked by syntax
+
+A value gpm connects to, redirects to or hands to a certificate authority must
+have the syntax of an address. A write, a dry run and `_parse` refuse anything
+else, for example `proxy host "app": upstream.host: "app:8080" must be a
+hostname or an IP address (no scheme, port, path or brackets)`.
+
+| Field | Accepted |
+|---|---|
+| `upstream.host` of a proxy host, a location, an upstream group member and an Ingress discovery template or profile; `target.host` of a stream host; `dockerDiscovery.publishedHost` | A name made of ASCII letters, digits, `-`, `_` and `.`, so any hostname, service name or container name, up to 253 characters in all and 63 between dots; or an unbracketed IPv4 or IPv6 address |
+| `targetDomain` of a redirect host | The same, or `[IPv6]`, optionally followed by `:port` and a path, query or fragment without white space, control or invisible characters, `<`, `>` or `"` |
+| `dnsSync.pihole.apexTarget`, `dnsSync.cloudflare.apexTarget`, `dnsSync.cloudflare.zoneName` | A name as above |
+| `acme.email` of a certificate | A bare address in printable ASCII, such as `admin@example.com`, without a display name |
+
+- **Stored values keep loading.** A value stored before this rule loads and is
+  reported as a config warning. Its object stays editable: a write is refused
+  only for a value it adds.
+- **Internationalised names** are written in their `xn--` form, for example
+  `xn--bcher-kva.example.com`. Other non-ASCII names can hold characters that are
+  invisible or look like others. They used to work as the upstream of a proxy
+  host; stored ones keep working, with the warning.
+- **Rollbacks are never blocked.** A revert, scoped revert or restore to a
+  state that holds such a value is accepted and logs a warning.
+- **Discovery keeps running.** A value a stored discovery template holds is
+  accepted on the hosts derived from it.
+- **Disabled settings blocks are not checked**, so a draft can stay in
+  `settings.yaml`.
+
+## Settings references stay intact
+
+Some settings name objects. Every write that changes the objects (save, dry
+run, batch, delete, discovery apply, revert, scoped revert, restore) is checked
+against them, not only a settings write:
+
+| Setting | Refused when the result has |
+|---|---|
+| `ingressDiscovery` and `dockerDiscovery` templates and profiles | A named object that is missing or unusable |
+| `pathBlock.allowFrom` | An `@<access-list>` that does not exist |
+| `adminAuth.providers`, with `ssoOnly: true` or `localLoginEnabled: false` | No provider that can sign anyone in to the panel ([what counts](../reference/config/settings/admin-auth.md#anti-lockout-rules)). A settings write is also refused when it adds a name that does not resolve |
+
+- **A stored config that already fails still loads**, with a config warning per
+  setting.
+- **Repair one write at a time.** On such a config, any write, a settings write
+  included, is accepted with a logged warning when it leaves the errors as they
+  are or removes some. A write that adds one is refused, and the message names
+  only what it adds.
+- **What counts as the same error** is the setting and the object it names, not
+  the reason: an access list that is unusable for two reasons can be repaired
+  one reason at a time.
+- **A login provider that does not resolve beside a working one** is a config
+  warning. It never blocks a delete, revert or restore.
+- **When the config on disk does not load**, a revert or restore is the way out.
+  It is accepted with a discovery or path block reference error, and refused
+  only when nobody could sign in to the panel afterwards.
+
 ## Writes must compile
 
 Every write that can add or change an object (save, batch, discovery apply,
@@ -204,8 +259,32 @@ and changes nothing that is running.
   same commit; renaming the file by hand works too. gpm never picks between two
   files that hold the same name (that is a duplicate-name validation error to
   merge by hand), and a write whose `<name>.yaml` holds another object is
-  refused until that object is saved. A restore archive may only
+  refused until that object is saved. A delete whose `<name>.yaml` holds another
+  object is refused with `409` (a discovery run skips it). A restore archive may only
   carry kind files named after a valid object name.
+
+## Git locks
+
+gpm commits every write with `git` in the config directory, and git allows one
+writer at a time.
+
+- **While another git command holds a lock**, a write waits up to 5 seconds and is
+  then refused with `the config repository is locked by another git process`.
+  Nothing is changed.
+- **A lock left by a crash** is removed at startup, or before a write once it is
+  90 seconds old. gpm logs `removed a stale git lock`.
+- **Your own long git command** in that directory, such as `git commit -a` with
+  the editor open, can lose its index lock the same way after 90 seconds. No file
+  is lost, but the command fails; run it again.
+- **A commit hook in the config repository** is stopped with the git command that
+  runs it, after 60 seconds; a background child that keeps git's output open is
+  ended 5 seconds after the command stops, so redirect such a child's output.
+- **After a crash of gpm in the middle of a revert or restore**, the files can be
+  half changed, and an API token rotated or deleted since the reverted-to commit
+  can be live again in its old form. Check `git status` and the latest commits in
+  the config directory (the first write after the restart commits leftover
+  files), then rotate or delete again every API token that was rotated or
+  deleted since that commit.
 
 ## Secrets
 

@@ -34,15 +34,14 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"os"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/Rake-Pro/go-proxy-manager/internal/model"
+	"github.com/Rake-Pro/go-proxy-manager/internal/netguard"
 )
 
 const (
@@ -206,7 +205,7 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	}
 	u, err := url.Parse(full.APIURL)
 	if err != nil || u.Scheme != "https" || u.Host == "" {
-		return nil, fmt.Errorf("kubernetes: apiURL must be an absolute https URL, got %q", full.APIURL)
+		return nil, fmt.Errorf("kubernetes: apiURL must be an absolute https URL, got %q", model.RedactURL(full.APIURL))
 	}
 	if full.TokenFile == "" {
 		return nil, fmt.Errorf("kubernetes: no tokenFile configured")
@@ -248,31 +247,8 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	}, nil
 }
 
-func refuseLinkLocal(network, address string, _ syscall.RawConn) error {
-	if strings.HasPrefix(network, "unix") {
-		return nil // a socket path, not a network address
-	}
-	host, _, err := net.SplitHostPort(address)
-	if err != nil {
-		host = address
-	} else if host == "" {
-		return nil // ":port": net dials the local system
-	}
-	// Control sees the resolved destination, an IP literal. A zone is dropped
-	// before parsing, since netip refuses one on an IPv4 address and an
-	// IPv4-mapped literal with a zone arrives as "169.254.169.254%eth0". What
-	// still does not parse is refused: the guard never lets through an address
-	// it cannot read.
-	bare, _, _ := strings.Cut(host, "%")
-	ip, err := netip.ParseAddr(bare)
-	if err != nil {
-		return fmt.Errorf("kubernetes: destination %q is not an IP address; refused", host)
-	}
-	if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
-		return fmt.Errorf("kubernetes: link-local destination %s refused", host)
-	}
-	return nil
-}
+// refuseLinkLocal is the shared connect-time link-local guard (netguard).
+var refuseLinkLocal = netguard.Control("kubernetes")
 
 // bearer returns the current token, re-reading it from disk when the cached copy
 // is older than tokenTTL. Projected ServiceAccount tokens are rotated in place by
@@ -327,14 +303,14 @@ func (c *Client) get(ctx context.Context, path string, query url.Values, out any
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, full, nil)
 	if err != nil {
-		return 0, fmt.Errorf("kubernetes: build request: %w", err)
+		return 0, fmt.Errorf("kubernetes: build request: %w", model.RedactURLError(err))
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Accept", "application/json")
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return 0, fmt.Errorf("kubernetes: GET %s: %w", path, err)
+		return 0, fmt.Errorf("kubernetes: GET %s: %w", path, model.RedactURLError(err))
 	}
 	defer resp.Body.Close()
 	// Read one byte past the cap so an oversized response is reported as such

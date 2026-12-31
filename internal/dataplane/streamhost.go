@@ -157,10 +157,11 @@ type streamTarget struct {
 	tlsMode string
 	tlsConf *tls.Config
 
-	// idle and maxPerSource are the host's TCP idleTimeout and
-	// maxConnsPerSource; 0 means no limit.
+	// idle, maxPerSource and maxConns are the host's TCP idleTimeout,
+	// maxConnsPerSource and maxConns; 0 means no limit.
 	idle         time.Duration
 	maxPerSource int
+	maxConns     int
 	// newPerMinute is the host's UDP newSessionsPerMinute; 0 means no limit.
 	newPerMinute int
 }
@@ -254,6 +255,7 @@ func buildStreamRoutes(cfg model.Config, certs *certResolver) (map[int]*streamRo
 			geoLoaded:  geoLoaded,
 
 			maxPerSource: h.MaxConnsPerSource,
+			maxConns:     h.MaxConns,
 			newPerMinute: h.NewSessionsPerMinute,
 		}
 		if d, err := time.ParseDuration(h.IdleTimeout); err == nil && d > 0 {
@@ -383,6 +385,12 @@ type tcpForwarder struct {
 	// forwarder, so connections opened before a reload still count after it.
 	mu        sync.Mutex
 	perSource map[string]int
+	// perHost counts the admitted open connections per stream host for
+	// maxConns. They are counted whether or not a cap is set, so a cap a reload
+	// adds or lowers sees the connections opened before it. fullLog is when each
+	// host's full cap was last logged.
+	perHost map[string]int
+	fullLog map[string]time.Time
 
 	// linger is streamHalfCloseLinger, read once at start so a test that
 	// shrinks the var does not race with connections of other forwarders.
@@ -397,7 +405,7 @@ func startTCPForwarder(port int, routes *streamRoutes, proxyProto func() *proxyP
 	if err != nil {
 		return nil, err
 	}
-	f := &tcpForwarder{port: port, ln: wrapProxyProtocol(ln, proxyProto), perSource: map[string]int{}, linger: streamHalfCloseLinger}
+	f := &tcpForwarder{port: port, ln: wrapProxyProtocol(ln, proxyProto), perSource: map[string]int{}, perHost: map[string]int{}, fullLog: map[string]time.Time{}, linger: streamHalfCloseLinger}
 	f.routes.Store(routes)
 	go f.acceptLoop()
 	log.Info().Int("port", port).Bool("sniRouted", routes.sni).Msg("stream: tcp listener started")
@@ -483,6 +491,12 @@ func (f *tcpForwarder) handle(client net.Conn) {
 		}
 		defer f.releaseSource(key)
 	}
+	// After the access list and the per-source cap, so a client those refuse
+	// never holds one of the host's slots.
+	if !f.acquireHost(target.name, target.maxConns) {
+		return
+	}
+	defer f.releaseHost(target.name)
 
 	var front net.Conn = client
 	if len(prefix) > 0 {
@@ -592,6 +606,35 @@ func (f *tcpForwarder) acquireSource(key string, max int) bool {
 	}
 	f.perSource[key]++
 	return true
+}
+
+// streamFullLogEvery bounds how often a stream host at maxConns is logged.
+const streamFullLogEvery = time.Minute
+
+// acquireHost counts a connection to host, reporting false when max (0: no
+// cap) are already open. A refusal is logged at most once per
+// streamFullLogEvery and host, so a flood cannot fill the log.
+func (f *tcpForwarder) acquireHost(host string, max int) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if n := f.perHost[host]; max > 0 && n >= max {
+		if now := time.Now(); now.Sub(f.fullLog[host]) >= streamFullLogEvery {
+			f.fullLog[host] = now
+			log.Warn().Int("port", f.port).Str("streamHost", host).Int("open", n).Int("maxConns", max).
+				Msg("stream: host is at maxConns; new connections are closed")
+		}
+		return false
+	}
+	f.perHost[host]++
+	return true
+}
+
+func (f *tcpForwarder) releaseHost(host string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.perHost[host]--; f.perHost[host] <= 0 {
+		delete(f.perHost, host)
+	}
 }
 
 func (f *tcpForwarder) releaseSource(key string) {

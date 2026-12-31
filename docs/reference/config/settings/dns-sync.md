@@ -15,14 +15,33 @@ contacts anything.
 | Field | Type | Notes |
 |-------|------|-------|
 | <span id="settings-dns-sync-pihole-enabled"></span> `pihole.enabled` | bool | Turn on local (LAN) CNAME reconciliation. |
-| <span id="settings-dns-sync-pihole-url"></span> `pihole.url` | string | Pi-hole base URL, absolute http/https, no `/api` suffix. Required when enabled. A plain `http://` URL whose host is not loopback is accepted but logged at warn (once per URL): the application password and the session id cross the network unencrypted. Prefer an `https://` URL. |
+| <span id="settings-dns-sync-pihole-url"></span> `pihole.url` | string | Pi-hole base URL, absolute http/https, no `/api` suffix. Required when enabled. A plain `http://` URL whose host is not loopback is accepted but logged at warn (once per URL): the application password and the session id cross the network unencrypted. Prefer an `https://` URL; `pihole.tls` pins the self-signed certificate a Pi-hole normally serves. Redirects are never followed, so neither credential reaches another host. |
+| <span id="settings-dns-sync-pihole-tls-pinned-cert-sha256"></span> `pihole.tls.pinnedCertSHA256` | []string | Optional, default none. 1 to 4 SHA-256 fingerprints of the Pi-hole's leaf certificate, in the format and with the rules of [`upstream.tls.pinnedCertSHA256`](../proxy-host.md#proxy-host-upstream-tls-pinned-cert-sha256). When set, gpm accepts exactly those certificates and skips chain, name and date checks; any other certificate fails the run before the application password is sent. Unset: the certificate is verified against the system roots. Needs an `https://` `pihole.url` (checked even while `pihole.enabled` is off). There is no option to skip verification. See [Pin the Pi-hole certificate](../../../how-to/pihole-certificate-pin.md). |
 | <span id="settings-dns-sync-pihole-app-password"></span> `pihole.appPassword` | Secret | Pi-hole **application password** (placeholder-resolved). Used for `POST /api/auth`. |
-| <span id="settings-dns-sync-pihole-apex-target"></span> `pihole.apexTarget` | string | CNAME target every managed record points at. Required when enabled. **Not an ownership marker**, see below. |
+| <span id="settings-dns-sync-pihole-apex-target"></span> `pihole.apexTarget` | string | CNAME target every managed record points at, a hostname. Required when enabled. **Not an ownership marker**, see below. |
 | <span id="settings-dns-sync-cloudflare-enabled"></span> `cloudflare.enabled` | bool | Turn on public zone reconciliation. |
 | <span id="settings-dns-sync-cloudflare-dns-provider-ref"></span> `cloudflare.dnsProviderRef` | string | Name of an existing [DNSProvider](../dns-provider.md) whose `config.apiToken` is reused. Required when enabled. |
 | <span id="settings-dns-sync-cloudflare-zone-name"></span> `cloudflare.zoneName` | string | Zone the records live in, e.g. `example.com`. Required when enabled. |
-| <span id="settings-dns-sync-cloudflare-apex-target"></span> `cloudflare.apexTarget` | string | CNAME content every managed record points at. Required when enabled. |
+| <span id="settings-dns-sync-cloudflare-apex-target"></span> `cloudflare.apexTarget` | string | CNAME content every managed record points at, a hostname. Required when enabled. |
 | <span id="settings-dns-sync-cloudflare-proxied"></span> `cloudflare.proxied` | bool | Cloudflare orange-cloud flag on created records. Default `false` (DNS only). |
+
+```yaml
+# config/settings.yaml
+dnsSync:
+  pihole:
+    enabled: true
+    url: https://192.0.2.10
+    tls:
+      pinnedCertSHA256:
+        - 3a7f0c5591de2b486ea1c409f38d72b65e10aac7349be2610fd84c9327b5e81d
+    appPassword: ${FILE:/run/secrets/pihole_app_password}
+    apexTarget: edge.example.com
+  cloudflare:
+    enabled: true
+    dnsProviderRef: cloudflare
+    zoneName: example.com
+    apexTarget: edge.example.com
+```
 
 **Ownership: what gpm will and will not delete.** Reconcile is *full-state*: the
 desired set is recomputed from the whole config on every run, so a record deleted

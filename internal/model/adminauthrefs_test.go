@@ -1,16 +1,19 @@
 package model
 
 import (
+	"errors"
+	"slices"
 	"strings"
 	"testing"
 )
 
-// oidcIdP builds a minimally valid OIDC identity provider.
+// oidcIdP builds an OIDC identity provider that signs admins in.
 func oidcIdP(name string) IdentityProvider {
 	return IdentityProvider{
-		ObjectMeta: ObjectMeta{Name: name},
-		Type:       IdPTypeOIDC,
-		OIDC:       &OIDCSpec{IssuerURL: "https://idp.example.com", ClientID: "gpm"},
+		ObjectMeta:  ObjectMeta{Name: name},
+		Type:        IdPTypeOIDC,
+		OIDC:        &OIDCSpec{IssuerURL: "https://idp.example.com", ClientID: "gpm"},
+		RoleMapping: &RoleMapping{AdminGroups: []string{"admins"}},
 	}
 }
 
@@ -22,82 +25,68 @@ func forwardAuthIdP(name string) IdentityProvider {
 	}
 }
 
-func TestAdminAuthValidateRefs(t *testing.T) {
+func TestAdminLoginIssues(t *testing.T) {
+	const base = "https://gpm.example.com"
+	noRole, defaultAdmin, userOnly, emptyMapping := oidcIdP("idp"), oidcIdP("idp"), oidcIdP("idp"), oidcIdP("idp")
+	noRole.RoleMapping = nil
+	defaultAdmin.RoleMapping = &RoleMapping{DefaultRole: "admin", AllowDefaultAdmin: true}
+	userOnly.RoleMapping = &RoleMapping{UserGroups: []string{"staff"}}
+	emptyMapping.RoleMapping = &RoleMapping{GroupsClaim: "groups"}
+	sso := func(names ...string) AdminAuthSettings { return AdminAuthSettings{Providers: names, SSOOnly: true} }
 	tests := []struct {
-		name     string
-		auth     AdminAuthSettings
-		idps     []IdentityProvider
-		wantErr  bool
-		contains []string // every fragment must appear in the error
+		name       string
+		auth       AdminAuthSettings
+		noBase     bool
+		idps       []IdentityProvider
+		unresolved []string // provider names
+		lockout    []string // fragments; nil = no lockout
 	}{
-		{
-			name: "ssoOnly off is never checked, even with a dangling provider",
-			auth: AdminAuthSettings{Providers: []string{"typo"}, LocalLoginEnabled: true},
-			idps: []IdentityProvider{oidcIdP("authentik-oidc")},
-		},
-		{
-			name: "ssoOnly with a resolving oidc provider passes",
-			auth: AdminAuthSettings{Providers: []string{"authentik-oidc"}, SSOOnly: true},
-			idps: []IdentityProvider{oidcIdP("authentik-oidc")},
-		},
-		{
-			name: "ssoOnly with several resolving oidc providers passes",
-			auth: AdminAuthSettings{Providers: []string{"a", "b"}, SSOOnly: true},
-			idps: []IdentityProvider{oidcIdP("a"), oidcIdP("b")},
-		},
-		{
-			name:     "ssoOnly with a typo'd provider is the lockout case",
-			auth:     AdminAuthSettings{Providers: []string{"authentik"}, SSOOnly: true},
-			idps:     []IdentityProvider{oidcIdP("authentik-oidc")},
-			wantErr:  true,
-			contains: []string{`"authentik"`, "does not exist", "ssoOnly"},
-		},
-		{
-			name:     "ssoOnly naming a forward-auth provider renders no button",
-			auth:     AdminAuthSettings{Providers: []string{"authentik-proxy"}, SSOOnly: true},
-			idps:     []IdentityProvider{forwardAuthIdP("authentik-proxy")},
-			wantErr:  true,
-			contains: []string{`"authentik-proxy"`, IdPTypeForwardAuth, IdPTypeOIDC},
-		},
-		{
-			name: "ssoOnly reports EVERY bad provider, not just the first",
-			auth: AdminAuthSettings{Providers: []string{"gone", "proxy"}, SSOOnly: true},
-			idps: []IdentityProvider{forwardAuthIdP("proxy")},
-			// A batch error means one fix round-trip instead of two.
-			wantErr:  true,
-			contains: []string{`"gone"`, `"proxy"`},
-		},
-		{
-			name:     "ssoOnly with one good and one bad provider still fails",
-			auth:     AdminAuthSettings{Providers: []string{"good", "gone"}, SSOOnly: true},
-			idps:     []IdentityProvider{oidcIdP("good")},
-			wantErr:  true,
-			contains: []string{`"gone"`},
-		},
-		{
-			name:     "ssoOnly with no providers at all",
-			auth:     AdminAuthSettings{SSOOnly: true},
-			wantErr:  true,
-			contains: []string{"at least one"},
-		},
+		{name: "local form on: never checked", auth: AdminAuthSettings{Providers: []string{"typo"}, LocalLoginEnabled: true}, noBase: true},
+		{name: "working provider", auth: sso("idp"), idps: []IdentityProvider{oidcIdP("idp")}},
+		{name: "several working providers", auth: sso("a", "b"), idps: []IdentityProvider{oidcIdP("a"), oidcIdP("b")}},
+		{name: "a default role that grants admin works", auth: sso("idp"), idps: []IdentityProvider{defaultAdmin}},
+		{name: "a user role signs in too", auth: sso("idp"), idps: []IdentityProvider{userOnly}},
+		{name: "local form off without ssoOnly is the same door", auth: AdminAuthSettings{Providers: []string{"idp"}},
+			unresolved: []string{"idp"}, lockout: []string{`adminAuth.providers: names identityProvider "idp", which does not exist`, "localLoginEnabled off", "turn localLoginEnabled on"}},
+		{name: "typo", auth: sso("authentik"), idps: []IdentityProvider{oidcIdP("authentik-oidc")},
+			unresolved: []string{"authentik"}, lockout: []string{`adminAuth.providers: names identityProvider "authentik", which does not exist`, "ssoOnly"}},
+		{name: "forward-auth provider", auth: sso("proxy"), idps: []IdentityProvider{forwardAuthIdP("proxy")},
+			unresolved: []string{"proxy"}, lockout: []string{`"proxy", whose type is "forward-auth"`}},
+		{name: "every bad provider is named", auth: sso("gone", "proxy"), idps: []IdentityProvider{forwardAuthIdP("proxy")},
+			unresolved: []string{"gone", "proxy"}, lockout: []string{`"gone"`, `"proxy"`}},
+		{name: "one missing beside a working one is no lockout", auth: sso("gone", "idp"), idps: []IdentityProvider{oidcIdP("idp")}, unresolved: []string{"gone"}},
+		{name: "one missing beside one that maps no role", auth: sso("gone", "idp"), idps: []IdentityProvider{noRole},
+			unresolved: []string{"gone"}, lockout: []string{`"gone", which does not exist`, `"idp", but its roleMapping gives no user a role`}},
+		{name: "no roleMapping", auth: sso("idp"), idps: []IdentityProvider{noRole}, lockout: []string{"gives no user a role"}},
+		{name: "a roleMapping that maps nothing", auth: sso("idp"), idps: []IdentityProvider{emptyMapping}, lockout: []string{"gives no user a role"}},
+		{name: "no externalBaseURL", auth: sso("idp"), noBase: true, idps: []IdentityProvider{oidcIdP("idp")}, lockout: []string{"externalBaseURL must be configured"}},
+		{name: "no providers at all", auth: sso(), lockout: []string{"no identityProvider"}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			err := tc.auth.ValidateRefs(Config{IdentityProviders: tc.idps})
-			if tc.wantErr != (err != nil) {
-				t.Fatalf("ValidateRefs() error = %v, wantErr %v", err, tc.wantErr)
+			s := Settings{AdminAuth: tc.auth, ExternalBaseURL: base}
+			if tc.noBase {
+				s.ExternalBaseURL = ""
 			}
-			if err == nil {
-				return
-			}
-			for _, want := range tc.contains {
-				if !strings.Contains(err.Error(), want) {
-					t.Errorf("ValidateRefs() = %q, want it to mention %q", err, want)
+			got := s.AdminLoginIssues(Config{IdentityProviders: tc.idps})
+			var names []string
+			for _, err := range got.Unresolved {
+				var ref *RefError
+				if !errors.As(err, &ref) || ref.Field != "adminAuth.providers" {
+					t.Fatalf("unresolved error %v carries no reference", err)
 				}
+				names = append(names, ref.Object)
 			}
-			// No Go identifier vocabulary in an operator-facing message.
-			if strings.Contains(err.Error(), "IdentityProvider{") {
-				t.Errorf("ValidateRefs() leaks Go syntax: %q", err)
+			if !slices.Equal(names, tc.unresolved) {
+				t.Errorf("unresolved = %v, want %v", names, tc.unresolved)
+			}
+			if (got.Lockout != nil) != (tc.lockout != nil) {
+				t.Fatalf("lockout = %v, want %v", got.Lockout, tc.lockout)
+			}
+			for _, want := range tc.lockout {
+				if !strings.Contains(got.Lockout.Error(), want) {
+					t.Errorf("lockout = %q, want it to mention %q", got.Lockout, want)
+				}
 			}
 		})
 	}

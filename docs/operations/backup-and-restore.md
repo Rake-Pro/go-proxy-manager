@@ -52,11 +52,17 @@ host crosses the network in clear text.
 shell script invoked by cron doesn't have that gotcha.
 
 **Restore** replaces the *entire* current config, validates the result, and
-commits it as one revision. If the archive doesn't validate (a dangling
-reference, including one a discovery template or profile names, a literal
-un-placeholdered secret, a corrupt/oversized upload) the
-working tree is rolled back to the pre-restore commit and **nothing is
-committed**: a bad restore attempt is a no-op, not a half-applied one:
+commits it as one revision.
+
+- **Refused archives.** A dangling reference (one a discovery template or
+  profile names included), a config in which nobody could sign in to the admin
+  panel, a literal un-placeholdered secret, or a corrupt or oversized upload.
+- **What a refused or failed restore leaves.** The last commit, with nothing
+  committed. The files keep the permissions they had, and the live API tokens
+  stay.
+- **What it does not keep.** Hand edits in the config directory that were never
+  committed, `api-tokens/` excepted. Commit them first; the same holds for a
+  revert.
 
 ```
 curl -fsS -X POST https://<admin>/api/restore \

@@ -51,18 +51,18 @@ package dnssync
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
-	"net/netip"
 	"sort"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/Rake-Pro/go-proxy-manager/internal/model"
+	"github.com/Rake-Pro/go-proxy-manager/internal/netguard"
 	"github.com/rs/zerolog/log"
 )
 
@@ -233,50 +233,34 @@ func New(load func(context.Context) (model.Config, model.Settings, error), ledge
 	return &Syncer{
 		load:   load,
 		ledger: ledger,
-		client: &http.Client{
-			Timeout: 20 * time.Second,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-			Transport: &http.Transport{
-				Proxy: nil, // never HTTPS_PROXY: a proxy would bypass the link-local guard
-				DialContext: (&net.Dialer{
-					Timeout:   5 * time.Second,
-					KeepAlive: 30 * time.Second,
-					Control:   refuseLinkLocal,
-				}).DialContext,
-				MaxIdleConns:    4,
-				IdleConnTimeout: 60 * time.Second,
-			},
+		client: newClient(nil),
+	}
+}
+
+// newClient is the HTTP client New describes; a nil tlsConfig verifies server
+// certificates against the system roots.
+func newClient(tlsConfig *tls.Config) *http.Client {
+	return &http.Client{
+		Timeout: 20 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+		Transport: &http.Transport{
+			Proxy: nil, // never HTTPS_PROXY: a proxy would bypass the link-local guard
+			DialContext: (&net.Dialer{
+				Timeout:   5 * time.Second,
+				KeepAlive: 30 * time.Second,
+				Control:   refuseLinkLocal,
+			}).DialContext,
+			TLSClientConfig: tlsConfig,
+			MaxIdleConns:    4,
+			IdleConnTimeout: 60 * time.Second,
 		},
 	}
 }
 
-func refuseLinkLocal(network, address string, _ syscall.RawConn) error {
-	if strings.HasPrefix(network, "unix") {
-		return nil // a socket path, not a network address
-	}
-	host, _, err := net.SplitHostPort(address)
-	if err != nil {
-		host = address
-	} else if host == "" {
-		return nil // ":port": net dials the local system
-	}
-	// Control sees the resolved destination, an IP literal. A zone is dropped
-	// before parsing, since netip refuses one on an IPv4 address and an
-	// IPv4-mapped literal with a zone arrives as "169.254.169.254%eth0". What
-	// still does not parse is refused: the guard never lets through an address
-	// it cannot read.
-	bare, _, _ := strings.Cut(host, "%")
-	ip, err := netip.ParseAddr(bare)
-	if err != nil {
-		return fmt.Errorf("dnssync: destination %q is not an IP address; refused", host)
-	}
-	if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
-		return fmt.Errorf("dnssync: link-local destination %s refused", host)
-	}
-	return nil
-}
+// refuseLinkLocal is the shared connect-time link-local guard (netguard).
+var refuseLinkLocal = netguard.Control("dnssync")
 
 // Status returns a snapshot of the last reconcile result.
 func (s *Syncer) Status() Status {

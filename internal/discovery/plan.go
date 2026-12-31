@@ -866,7 +866,7 @@ func Plan(cfg model.Config, own Ownership, items []Item) Result {
 // ChainDiffers reports whether the fields a derive copies verbatim from tmpl
 // onto a host (TLS including client auth, timeouts, robotsNoIndex,
 // middlewares, access lists and their mode, locations, response-header policy,
-// the path block switch, trustedProxies when tmpl sets it, and the upstream or
+// the path block switch, the access-log policy, trustedProxies when tmpl sets it, and the upstream or
 // upstream group when upstream is true) differ between a stored host and tmpl.
 // Both sides are compared in the YAML form the store writes, so an explicit
 // empty list in settings and the nil a stored host round-trips to compare
@@ -889,6 +889,7 @@ func ChainDiffers(cur model.ProxyHost, tmpl model.IngressHostTemplate, upstream 
 		Locations:            model.CloneLocations(tmpl.Locations),
 		StripResponseHeaders: tmpl.StripResponseHeaders,
 		PathBlock:            tmpl.PathBlock,
+		AccessLog:            tmpl.AccessLog,
 		SecurityHeaders:      tmpl.SecurityHeaders,
 		TrustedProxies:       tmpl.TrustedProxies,
 	}
@@ -925,6 +926,7 @@ func withChain(dst, src model.ProxyHost, upstream bool) model.ProxyHost {
 	dst.Locations = src.Locations
 	dst.StripResponseHeaders = src.StripResponseHeaders
 	dst.PathBlock = src.PathBlock
+	dst.AccessLog = src.AccessLog
 	dst.SecurityHeaders = src.SecurityHeaders
 	if src.TrustedProxies != nil {
 		dst.TrustedProxies = src.TrustedProxies

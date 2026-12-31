@@ -35,6 +35,7 @@ rationale is in [Design: Kubernetes Ingress discovery (DNS sync phase 2)](https:
 | <span id="settings-ingress-discovery-template-locations"></span> `template.locations` | []Location | Path-scoped overrides stamped verbatim onto every derived host, the same shape as [ProxyHost: `locations`](../proxy-host.md) (own upstream or group, own middleware/access-list chain, `stripPrefix`, inline `auth`/`rateLimit`), validated by the same rules at settings-write time. **Operator-side only**: they live on the template or a named profile, never on the `Ingress`, so the annotation model is unchanged (a tenant can pick a profile that carries them, never name a path or chain). Meant for a profile written for one service whose upstream is not the cluster ingress controller (a hostPort pod with a sidecar under a path, say); on the default template they would apply to every derived host. |
 | <span id="settings-ingress-discovery-template-strip-response-headers"></span> `template.stripResponseHeaders` | []string | Applied to every derived host: response headers removed from what its upstream sends, exactly as on a hand-written host, and validated by the same rules. Without it a hand-set list on a managed host is reverted on the next reconcile (unlike `tags` and an unset `trustedProxies`, which are kept). See [StripResponseHeaders](security-headers.md#strip-response-headers-section). |
 | <span id="settings-ingress-discovery-template-path-block"></span> `template.pathBlock` | string | `inherit` (default) or `off`, stamped onto every derived host exactly as [ProxyHost: `pathBlock`](../proxy-host.md#proxy-host-path-block): `off` keeps the fleet [path block list](path-block.md) away from the derived hosts. Set it here or on a profile, never on the derived host, which is rebuilt at the next reconcile. |
+| <span id="settings-ingress-discovery-template-access-log"></span> `template.accessLog` | HostAccessLog | `accessLog.redactPaths`, stamped onto every derived host exactly as [ProxyHost: `accessLog`](../proxy-host.md#proxy-host-access-log): path prefixes whose remainder is kept out of the access log. Set it here or on a profile, never on the derived host, which is rebuilt at the next reconcile. No annotation sets or changes it. |
 | <span id="settings-ingress-discovery-template-security-headers"></span> `template.securityHeaders` | map | Applied to every derived host: that host's `securityHeaders` override (name -> value/scope), merged over `settings.securityHeaders` per key at request time. Validated by the same rules as a hand-written host. Without it a hand-set override on a managed host is reverted on the next reconcile. See [Security headers](security-headers.md#settings-security-headers). |
 | <span id="settings-ingress-discovery-template-default-dns"></span> `template.defaultDNS` | DNSSyncPolicy | The `dns` policy a derived host gets when the corresponding annotation is absent. Each flag is overridden individually by its annotation. |
 | <span id="settings-ingress-discovery-template-allowed-domain-suffixes"></span> `template.allowedDomainSuffixes` | []string | Optional. **Narrows** the top-level `allowedDomainSuffixes` for hosts derived from the template. Must be a **subset** of the global list (checked at settings-write time); empty means no narrowing. |
@@ -136,7 +137,7 @@ host keeps serving, with a chain nobody chose.
 shape and the same validation as `template`** (`upstream` XOR `upstreamGroupRef`,
 required `tls.certificateRef`, name-checked `middlewares`/`accessLists`,
 `robotsNoIndex`, range-checked `timeouts`, `tags`, `trustedProxies`,
-validated `stripResponseHeaders`, `pathBlock`, `securityHeaders`, `defaultDNS`). An `Ingress` picks one with `gpm.rake.pro/profile`.
+validated `stripResponseHeaders`, `pathBlock`, `accessLog`, `securityHeaders`, `defaultDNS`). An `Ingress` picks one with `gpm.rake.pro/profile`.
 
 **The annotation carries a name and nothing else: that is the security model.**
 An Ingress author is untrusted: in a shared cluster a tenant may be able to
@@ -194,7 +195,7 @@ tenant take their own service offline with a one-character manifest edit. If the
 stored chain differs from the profile (`upstream`, `upstreamGroupRef`, `tls`
 including `clientAuth`, `timeouts`, `robotsNoIndex`, `middlewares`,
 `accessLists`, `accessListsMode`, `locations`, `stripResponseHeaders`,
-`pathBlock`, `securityHeaders`), or one of its domains is no longer
+`pathBlock`, `accessLog`, `securityHeaders`), or one of its domains is no longer
 allowed by `allowedDomainSuffixes` or the profile's `allowedHostnames`, the
 policy was changed after the host was written, and the host is **disabled** the
 same way, so a malformed Ingress cannot keep the old chain or name in service.
@@ -227,11 +228,11 @@ template or profile can name, with the error text a settings write gives:
 - **Revert, scoped revert and restore.** A restored tree that fails the check is
   rolled back and nothing is committed.
 - **A config already stored in that state** (a hand edit or a `git pull`) still
-  loads, with a config warning naming the reference. Object writes on it are
-  accepted; a settings write is refused until it fixes the reference.
-- **The check is off for object writes while the stored config fails it.** Until
-  the stored state passes again, a second reference can be broken and a revert
-  or restore that fails the check is let through.
+  loads, with a config warning naming the reference.
+- **It may not get worse.** While the stored config fails the check, a write
+  (settings, object, revert or restore) passes when it leaves the errors as they
+  are or removes some, and is refused when it adds one
+  ([Settings references stay intact](../../../concepts/config-model.md#settings-references-stay-intact)).
 
 The prefix-migration refusal (`annotationPrefix`) stays a settings-write check.
 

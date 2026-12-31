@@ -23,7 +23,10 @@ import (
 // handlers and the certificate resolver. A new router is built on each reload
 // and swapped in atomically.
 type router struct {
-	hosts     map[string]*hostHandler // proxy hosts (full middleware chain)
+	hosts map[string]*hostHandler // proxy hosts (full middleware chain)
+	// unroutedRedact serves the request observer only (see redactorFor).
+	unroutedRedact map[string]pathRedactor
+
 	redirects map[string]*redirectHandler
 	parked    map[string]*parkedHandler
 	certs     *certResolver
@@ -151,6 +154,7 @@ func buildRouter(cfg model.Config, certDir string, health groupResolver) (*route
 		// redirect/parked hosts. A proxy host composes its own merge below.
 		securityHeaders: partitionSecurityHeaders(currentSecurityHeaders()),
 		clientCAs:       clientCAs,
+		unroutedRedact:  unroutedRedactors(cfg.ProxyHosts),
 	}
 	// Only a raised fleet floor needs a config of its own: at 1.2 the listener's
 	// own TLSConfig already is the default, so nil keeps the zero-overhead path.
@@ -199,7 +203,8 @@ func buildRouter(cfg model.Config, certDir string, health groupResolver) (*route
 				return nil, fmt.Errorf("proxy host %q: errorPages: %w", h.Name, epErr)
 			}
 		}
-		proxy, upLabel, err := hostProxy(h, reg, hostEP)
+		ident := assertedIdentityHeaders(h, reg)
+		proxy, upLabel, err := hostProxy(h, ident, reg, hostEP)
 		if err != nil {
 			return nil, fmt.Errorf("proxy host %q: %w", h.Name, err)
 		}
@@ -209,7 +214,7 @@ func buildRouter(cfg model.Config, certDir string, health groupResolver) (*route
 		// host is exempt per REQUEST hostname (see serveHTTPS), so a host that
 		// also happens to carry an exempt name is not exempt on its other names.
 		hh.maintenanceExempt = h.AdminEdge
-		if hh.locations, err = buildLocations(h, reg, hostEP); err != nil {
+		if hh.locations, err = buildLocations(h, ident, reg, hostEP); err != nil {
 			return nil, fmt.Errorf("proxy host %q: %w", h.Name, err)
 		}
 		specs, owned := locationOnlyGates(h, reg)
@@ -235,6 +240,7 @@ func buildRouter(cfg model.Config, certDir string, health groupResolver) (*route
 		// per request, before the chain runs (see clientip.go).
 		hh.trustedProxies = hostTrustedProxies(h)
 		hh.chainKey = hostChainKey(h, cfg, hh.trustedProxies)
+		hh.redact = compilePathRedactor(h)
 		// Client-certificate passthrough headers ride the same strip model: the
 		// fixed names are in the baseline denylist, and a custom subject header is
 		// added to this host's strip set, so no untrusted peer can assert either -
@@ -242,6 +248,10 @@ func buildRouter(cfg model.Config, certDir string, health groupResolver) (*route
 		if hh.certID = compileCertIdentity(h.TLS); hh.certID != nil {
 			hh.identityHeaders = append(hh.identityHeaders, hh.certID.subject)
 		}
+		// settings.stripIdentityHeaders joins the host's strip set the same way:
+		// a name a gate sets as well still reaches the upstream, because the gate
+		// runs after the strip.
+		hh.identityHeaders = append(hh.identityHeaders, currentStripIdentityHeaders()...)
 		hh.hsts = hstsHeader(h.TLS.HSTS)
 		hh.robots = robotsHeader(h.RobotsNoIndex)
 		hh.securityHeaders = partitionSecurityHeaders(mergedSecurityHeaders(h.SecurityHeaders))
@@ -329,6 +339,15 @@ func robotsHeader(noIndex bool) string {
 	return "noindex, nofollow"
 }
 
+// routeOrder returns a copy of locs in the order a request path is tried
+// against them: longest path first, the first match wins (see
+// hostHandler.route).
+func routeOrder(locs []model.Location) []model.Location {
+	out := append([]model.Location{}, locs...)
+	sort.SliceStable(out, func(i, j int) bool { return len(out[i].Path) > len(out[j].Path) })
+	return out
+}
+
 // normalizeLocationPrefix canonicalizes a configured location path for boundary
 // matching: cleaned, and with any trailing slash trimmed (root stays "/") so the
 // "prefix + \"/\"" boundary test in route() composes correctly.
@@ -349,8 +368,9 @@ func normalizeLocationPrefix(p string) string {
 // into compression, the terminal handler is wrapped to gzip eligible responses
 // - outside (closer to the client than) any InterceptUpstream body
 // replacement, so a rendered error page is itself eligible for compression.
-func hostProxy(h model.ProxyHost, reg *registry, ep *compiledErrorPages) (http.Handler, string, error) {
-	ident := assertedIdentityHeaders(h, reg)
+// ident is the restore list of the WHOLE host (assertedIdentityHeaders), which a
+// location's host copy cannot supply: that copy leaves out the inline blocks.
+func hostProxy(h model.ProxyHost, ident []string, reg *registry, ep *compiledErrorPages) (http.Handler, string, error) {
 	// The host's effective strip list (settings default unioned with its own),
 	// handed to the reverse proxy so ModifyResponse can remove those headers from
 	// the upstream's own response before the stdlib copies it out. A location
@@ -403,10 +423,18 @@ func hostProxy(h model.ProxyHost, reg *registry, ep *compiledErrorPages) (http.H
 // assertedIdentityHeaders is the canonical set of header names gpm may set on a
 // request to this host on its own authority: the baseline denylist (which is
 // exactly the set of names gpm strips from untrusted clients and then re-asserts
-// from a verified identity), the host's provider-configured headers, and its
-// client-certificate subject header. It is handed to the reverse proxy so those
+// from a verified identity), the host's provider-configured headers, the
+// settings.stripIdentityHeaders names, and its client-certificate subject
+// header. It is handed to the reverse proxy so those
 // names can be restored after the stdlib's Connection-header purge (see
 // reassertIdentity); it is NOT an authorization input.
+//
+// It is computed once per host, from the host as configured with all of its
+// locations, and shared by every route, exactly like the strip set
+// (hostHandler.identityHeaders): both come from hostIdentityTrust, so a name
+// gpm strips is a name gpm restores, however the gate that sets it is attached.
+// On a route whose gates do not set a name there is nothing inbound to restore,
+// because the strip removed the client's copy.
 func assertedIdentityHeaders(h model.ProxyHost, reg *registry) []string {
 	extra, _ := hostIdentityTrust(h, reg)
 	names := make([]string, 0, len(baselineIdentityHeaders)+len(extra)+1)
@@ -428,6 +456,9 @@ func assertedIdentityHeaders(h model.ProxyHost, reg *registry) []string {
 	for _, n := range extra {
 		add(n)
 	}
+	for _, n := range currentStripIdentityHeaders() {
+		add(n)
+	}
 	if ci := compileCertIdentity(h.TLS); ci != nil {
 		add(ci.subject)
 	}
@@ -443,13 +474,12 @@ func assertedIdentityHeaders(h model.ProxyHost, reg *registry) []string {
 // stripPrefix, which removes the matched prefix on the way to the upstream (see
 // stripPrefixHandler). ep is the host's compiled errorPages override
 // (already resolved by the caller); a location has no override of its own, so
-// it shares its host's.
-func buildLocations(h model.ProxyHost, reg *registry, ep *compiledErrorPages) ([]locationRoute, error) {
+// it shares its host's. ident is the host's restore list (see hostProxy).
+func buildLocations(h model.ProxyHost, ident []string, reg *registry, ep *compiledErrorPages) ([]locationRoute, error) {
 	if len(h.Locations) == 0 {
 		return nil, nil
 	}
-	locs := append([]model.Location{}, h.Locations...)
-	sort.SliceStable(locs, func(i, j int) bool { return len(locs[i].Path) > len(locs[j].Path) })
+	locs := routeOrder(h.Locations)
 	routes := make([]locationRoute, 0, len(locs))
 	for _, loc := range locs {
 		lh := h
@@ -465,7 +495,7 @@ func buildLocations(h model.ProxyHost, reg *registry, ep *compiledErrorPages) ([
 		// The location's own access lists travel in locationInline as a
 		// separate group; lh keeps the host's lists and the host's mode.
 		lh.Locations = nil
-		proxy, upLabel, err := hostProxy(lh, reg, ep)
+		proxy, upLabel, err := hostProxy(lh, ident, reg, ep)
 		if err != nil {
 			return nil, fmt.Errorf("location %q: %w", loc.Path, err)
 		}
@@ -497,6 +527,11 @@ func buildLocations(h model.ProxyHost, reg *registry, ep *compiledErrorPages) ([
 //   - two DIFFERENT specs that own a common path are both left out, since the
 //     wrong one would redeem the other's sign-in (other roles, other provider);
 //   - an outpost prefix of "/" is left out: it would claim the whole host.
+//
+// A gate whose provider is missing or of another type (interactiveOwned) is
+// returned too, so its own path answers 503 like that of a gate whose secret
+// does not resolve, instead of reaching the upstream. Such gates come last, and
+// route takes the first match, so one never takes a path from a gate that works.
 func locationOnlyGates(h model.ProxyHost, reg *registry) ([]model.AuthMiddleware, []ownedPaths) {
 	resolve := func(names []string, inline *model.AuthMiddleware) []model.AuthMiddleware {
 		var out []model.AuthMiddleware
@@ -515,13 +550,18 @@ func locationOnlyGates(h model.ProxyHost, reg *registry) ([]model.AuthMiddleware
 			return nil, nil
 		}
 	}
-	var specs []model.AuthMiddleware
-	var owned []ownedPaths
+	var specs, unusable []model.AuthMiddleware
+	var owned, unusableOwned []ownedPaths
 	seen := map[string]struct{}{}
 	for _, loc := range h.Locations {
 		for _, a := range resolve(loc.Middlewares, loc.Auth) {
-			o, ok := interactiveOwned(a, reg)
+			o, usable, ok := interactiveOwned(a, reg)
 			if !ok || o.prefix == "/" {
+				continue
+			}
+			if !usable {
+				unusable = append(unusable, a)
+				unusableOwned = append(unusableOwned, o)
 				continue
 			}
 			// Two blocks that differ only in how they are written are one gate.
@@ -558,7 +598,7 @@ func locationOnlyGates(h model.ProxyHost, reg *registry) ([]model.AuthMiddleware
 			keptOwned = append(keptOwned, owned[i])
 		}
 	}
-	return keptSpecs, keptOwned
+	return append(keptSpecs, unusable...), append(keptOwned, unusableOwned...)
 }
 
 // baseHostTLSConfig returns a per-host TLS config with the shared cert resolver,
@@ -800,6 +840,7 @@ func (rt *router) serveHTTPS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if hh, ok := rt.hosts[name]; ok {
+		r = withRedaction(r, hh.redact)
 		// Maintenance short-circuits the whole chain: no path normalization, no
 		// auth work, no upstream dial - the host is deliberately out of service,
 		// so gpm answers for it. It sits INSIDE the mTLS gate above, so a host
@@ -950,6 +991,7 @@ func (rt *router) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if hh, ok := rt.hosts[name]; ok {
+		r = withRedaction(r, hh.redact)
 		if !normalizeRequestPath(r) {
 			http.Error(w, "bad request path", http.StatusBadRequest)
 			return

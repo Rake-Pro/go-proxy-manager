@@ -514,7 +514,7 @@ func TestWizardImportShowsInvalidVerdict(t *testing.T) {
 	// Both importers report the verdict under the name the wizard reads.
 	for _, fn := range []string{"async function runHostWizard() {", "async function runCertWizard() {"} {
 		requireAll(t, fn, jsRegion(t, js, fn, "\n}\n"),
-			"invalid: data.valid === false ? (data.error || 'The server could not validate this object.') : '',")
+			"invalid: data.valid === false ? maskPem(data.error || 'The server could not validate this object.').text : '',")
 	}
 }
 
@@ -552,7 +552,7 @@ func TestCertEditorBundleWarning(t *testing.T) {
 		// From the URL that will be written; blank is Let's Encrypt unless
 		// the picker says Custom.
 		"const url = $('#ct-dir').value.trim();\n    const ca = url ? caPresetFor(url) : preset;",
-		"$('#ct-ca-bundle-warn').hidden = ca.id === 'custom' || !$('#ct-cabundle').value.trim();",
+		"$('#ct-ca-bundle-warn').hidden = ca.id === 'custom' || !bundleCtl.text().trim();",
 		"$('#ct-cabundle').addEventListener('input', bundleWarn);",
 		"$('#ct-dir').addEventListener('input', bundleWarn);",
 	)
@@ -561,7 +561,7 @@ func TestCertEditorBundleWarning(t *testing.T) {
 	}
 	// The bundle is in the field before the load-time applyCA decides the
 	// warning, or the warning is wrong on load.
-	if fill, apply := strings.Index(ed, "$('#ct-cabundle').value = acme.caBundle || '';"), strings.Index(ed, "applyCA(preset, false);"); fill < 0 || apply < 0 || fill > apply {
+	if fill, apply := strings.Index(ed, "const bundleCtl = wirePemField($('#ct-cabundle'), acme.caBundle,"), strings.Index(ed, "applyCA(preset, false);"); fill < 0 || apply < 0 || fill > apply {
 		t.Error("the CA bundle field is filled after the load-time applyCA")
 	}
 	apply := jsRegion(t, ed, "function applyCA(p, picked) {", "\n  }\n")

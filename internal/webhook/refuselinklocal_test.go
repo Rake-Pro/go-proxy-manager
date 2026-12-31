@@ -30,6 +30,11 @@ func TestRefuseLinkLocalFailsClosed(t *testing.T) {
 		{"tcp6", "[fe80::1%eth0]:80", true},
 		{"tcp6", "[ff02::1%eth0]:80", true},
 		{"tcp4", "169.254.169.254:80", true},
+		{"tcp6", "[::a9fe:a9fe]:80", true}, // embedded link-local: IPv4-compatible, NAT64, 6to4
+		{"tcp6", "[64:ff9b::a9fe:a9fe]:80", true},
+		{"tcp6", "[64:ff9b:1::a9fe:a9fe]:80", true},
+		{"tcp6", "[2002:a9fe:a9fe::1]:80", true},
+		{"tcp6", "[64:ff9b::192.0.2.10]:443", false},
 		{"tcp6", "[fe80::1]:80", true},
 		{"tcp4", "224.0.0.251:5353", true},
 		{"tcp", "example.com:443", true}, // never a resolved destination

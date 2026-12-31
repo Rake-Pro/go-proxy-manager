@@ -21,18 +21,33 @@ local login was turned off or the local admin credential is no longer
 configured. To end every session regardless, an admin calls
 `POST /api/sessions/revoke`, which keeps only the caller's own.
 
-**Anti-lockout rules on `adminAuth`.** A settings write is refused when:
+## Anti-lockout rules
 
-- no login method is left at all (`localLoginEnabled: false` and no `providers`), or
-- `ssoOnly: true` and `providers` is empty, or
-- `ssoOnly: true` and any `providers` entry does not resolve to an existing
-  `IdentityProvider` of type `oidc`.
+`localLoginEnabled: false` without `providers`, and `ssoOnly: true` without
+`providers`, are never valid. With `ssoOnly: true` or `localLoginEnabled: false`
+there is no password form, so at least one listed provider must be able to sign
+someone in. A provider can when all of these hold:
 
-The third rule is the one that used to bite: with `ssoOnly` there is no password
-form, so a typo'd provider name (or one naming a `forward-auth` provider) renders
-a login page with **zero** buttons, a total lockout recoverable only by editing
-the config repo and redeploying. The error names the provider and why it cannot
-be used.
+| Condition | Why |
+|---|---|
+| It exists and its `type` is `oidc` | No other type gives a sign-in button |
+| `externalBaseURL` is set | The sign-in redirect is built from it |
+| Its `roleMapping` gives some user a role: `adminGroups`, `userGroups` or `defaultRole` | A user without a role is turned away. A user who only gets the `user` role signs in read-only |
+
+Whether the issuer answers and the client secret resolves is not checked.
+
+| Write | No listed provider can sign anyone in | One entry does not resolve, another works |
+|---|---|---|
+| Settings write | Refused (`400`) | Refused when the write adds the entry |
+| Save, dry run, batch or delete of an identity provider | Refused (`400`; `DELETE` answers `409`) | Accepted, with a config warning |
+| Revert, scoped revert, restore | Refused, and the working tree is rolled back | Accepted, with a config warning |
+| Load, HA follower pull | Config warning | Config warning |
+
+- **To retire the last working provider**, add another one or turn local sign-in
+  on first.
+- **A config already stored in the locked-out state** takes other writes, so it
+  can be repaired
+  ([Settings references stay intact](../../../concepts/config-model.md#settings-references-stay-intact)).
 
 ## Break-glass recovery
 

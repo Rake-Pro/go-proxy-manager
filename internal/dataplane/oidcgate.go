@@ -11,9 +11,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -36,6 +38,8 @@ const (
 	// oidcCallbackPath is the reserved path gpm handles for the OIDC redirect.
 	// The IdP must list https://<host>/__gpm/oidc/callback as a redirect URI.
 	oidcCallbackPath = "/__gpm/oidc/callback"
+	// oidcLogoutPath is the reserved sign-out path (see handleLogout).
+	oidcLogoutPath = "/__gpm/oidc/logout"
 	// The __Host- prefix makes the browser enforce what these cookies already set
 	// themselves - Secure, host-locked (no Domain), Path=/ - so a sibling subdomain
 	// cannot plant a same-named Domain-scoped shadow cookie. The data plane is
@@ -54,6 +58,9 @@ const (
 	oidcSessionTTL = 1 * time.Hour
 	oidcStateTTL   = 10 * time.Minute
 )
+
+// oidcOwnedPaths are the paths an OIDC gate answers itself.
+var oidcOwnedPaths = []string{oidcCallbackPath, oidcLogoutPath}
 
 // ssoKeyFile is the name of the persisted SSO signing key under the state dir.
 const ssoKeyFile = "sso_signing.key"
@@ -420,6 +427,11 @@ var errOIDCHostNotConfigured = errors.New("request host is not a configured doma
 // oidcDiscoveryTimeout bounds one shared OIDC discovery.
 const oidcDiscoveryTimeout = 30 * time.Second
 
+// oidcLogoutDiscoveryWait is the longest a sign-out waits for a discovery that
+// is not cached. The answer that clears the cookies goes out only after it, so
+// a provider that does not answer must not hold it back.
+const oidcLogoutDiscoveryWait = 2 * time.Second
+
 // oidcClientEntry is one cache slot. ready is closed when discovery for this key
 // has finished; concurrent callers wait on it instead of repeating the discovery
 // (singleflight, without the extra dependency) and, crucially, without holding
@@ -554,6 +566,31 @@ func (d *dataOIDC) client(ctx context.Context, host string) (*oidc.Client, error
 	return e.client, e.err
 }
 
+// clientWithin is client with a bound on the wait. client runs a discovery that
+// is not cached in the calling goroutine, for up to oidcDiscoveryTimeout, so it
+// gets a goroutine of its own here: past the wait the discovery goes on and
+// fills the cache, and a caller that only waits for another one's gives up
+// with the context, so at most one goroutine per domain outlives its request.
+func (d *dataOIDC) clientWithin(r *http.Request, wait time.Duration) (*oidc.Client, error) {
+	ctx, cancel := context.WithTimeout(r.Context(), wait)
+	defer cancel()
+	type result struct {
+		client *oidc.Client
+		err    error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		c, err := d.client(ctx, r.Host)
+		ch <- result{c, err}
+	}()
+	select {
+	case res := <-ch:
+		return res.client, res.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 // authorized applies the role policy. With neither a role mapping nor required
 // roles, the gate means "require a valid SSO login" and any authenticated user
 // passes; otherwise the mapped role must satisfy the requirement.
@@ -577,8 +614,12 @@ func (d *dataOIDC) handler(next http.Handler) http.Handler {
 			refuse(w, r, http.StatusNotFound, d.ep, d.hostName, "no such host")
 			return
 		}
-		if d.owns(r.URL.Path) {
+		switch r.URL.Path {
+		case oidcCallbackPath:
 			d.handleCallback(w, r)
+			return
+		case oidcLogoutPath:
+			d.handleLogout(w, r)
 			return
 		}
 		var sess oidcSession
@@ -598,8 +639,9 @@ func (d *dataOIDC) handler(next http.Handler) http.Handler {
 	})
 }
 
-// owns reports whether path is the gate's own pass-through path, the callback.
-func (d *dataOIDC) owns(path string) bool { return path == oidcCallbackPath }
+// owns reports whether path is one of the gate's own pass-through paths, the
+// callback and the sign-out path.
+func (d *dataOIDC) owns(path string) bool { return slices.Contains(oidcOwnedPaths, path) }
 
 func (d *dataOIDC) beginLogin(w http.ResponseWriter, r *http.Request) {
 	client, err := d.client(r.Context(), r.Host)
@@ -684,6 +726,95 @@ func (d *dataOIDC) handleCallback(w http.ResponseWriter, r *http.Request) {
 		Iat: time.Now().Unix(), EmailVerified: claims.EmailVerified,
 	}, oidcSessionTTL)
 	http.Redirect(w, r, sanitizeSSOReturn(st.Return), http.StatusFound)
+}
+
+// signOutCSRF refuses a cross-site sign-out POST: a browser names the origin of
+// a form post in Sec-Fetch-Site or, over plain HTTP and in older browsers, in
+// Origin. A request with neither header is not a browser's.
+var signOutCSRF = http.NewCrossOriginProtection()
+
+// handleLogout serves the sign-out path. It works without a valid session, so
+// signing out twice is harmless.
+//
+// Only a POST signs out, and only one that is not cross-site: a link or an
+// image on another site can at most show the page. A GET changes nothing; it
+// answers a page with the sign-out button while the browser holds a session
+// cookie, and the "signed out" page otherwise, which is also where a provider
+// sends the browser back to.
+//
+// The sign-out clears the cookies in this browser and hands the browser to the
+// provider's end-session endpoint when discovery names one. The redirect is
+// built from that endpoint and the request host, which handler has checked
+// against the configured domains; nothing else in the request reaches it. The
+// session cookie is stateless, so a copy of it stays valid until it expires or
+// RevokeAllSSOSessions runs.
+func (d *dataOIDC) handleLogout(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	switch r.Method {
+	case http.MethodGet, http.MethodHead:
+		if _, err := r.Cookie(oidcSessionCookie); err == nil {
+			writeSignOutPage(w, "Sign out", `<form method="post" action="`+oidcLogoutPath+`"><button type="submit">Sign out</button></form>`)
+			return
+		}
+		writeSignOutPage(w, "Signed out", signedOutBody)
+		return
+	case http.MethodPost:
+	default:
+		w.Header().Set("Allow", "GET, HEAD, POST")
+		refuse(w, r, http.StatusMethodNotAllowed, d.ep, d.hostName, "method not allowed")
+		return
+	}
+	if err := signOutCSRF.Check(r); err != nil {
+		countDenial(r, "auth-oidc")
+		refuse(w, r, http.StatusForbidden, d.ep, d.hostName, "cross-site sign-out refused")
+		return
+	}
+	clearSignedCookie(w, oidcSessionCookie)
+	clearSignedCookie(w, oidcStateCookie)
+	client, err := d.clientWithin(r, oidcLogoutDiscoveryWait)
+	if err != nil {
+		// The provider cannot be reached: the local sign-out stands.
+		log.Warn().Str("host", d.hostName).Err(err).Msg("oidc: sign-out without the provider, discovery failed")
+	} else if u, ok := client.EndSessionURL("https://" + hostKey(r.Host) + oidcLogoutPath); ok {
+		http.Redirect(w, r, u, http.StatusSeeOther)
+		return
+	}
+	writeSignOutPage(w, "Signed out", signedOutBody)
+}
+
+const signedOutBody = `<p>You are signed out of this site.</p><p><a href="/">Sign in again</a></p>`
+
+// writeSignOutPage writes one of the gate's own sign-out pages. title and body
+// are constants. The page may not be framed, so another site cannot trick a
+// visitor into pressing its button.
+func writeSignOutPage(w http.ResponseWriter, title, body string) {
+	h := w.Header()
+	h.Set("Content-Type", "text/html; charset=utf-8")
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("X-Frame-Options", "DENY")
+	h.Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'")
+	_, _ = io.WriteString(w, `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>`+title+`</title>
+<style>
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
+background:#0f1115;color:#e6e8ee;font:16px/1.6 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+main{max-width:32rem;padding:2rem;text-align:center}
+h1{font-size:1.5rem;margin:0 0 .5rem}
+p{margin:0 0 .5rem;color:#9aa3b2}
+a{color:#e6e8ee}
+button{font:inherit;padding:.4rem 1.2rem;cursor:pointer}
+</style>
+</head>
+<body><main>
+<h1>`+title+`</h1>
+`+body+`
+</main></body>
+</html>
+`)
 }
 
 // injectSSOIdentity sets authoritative identity headers for the upstream after a

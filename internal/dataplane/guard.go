@@ -23,7 +23,11 @@ type guard struct {
 
 type guardTrigger struct {
 	name        string              // optional label, reported as "guard:<name>"
-	paths       map[string]struct{} // nil = any path
+	paths       map[string]struct{} // compared by equality (exact, trailing-slash)
+	prefixes    []string            // compared on a segment boundary (prefix)
+	anyPath     bool                // no path condition
+	trimSlash   bool                // trailing-slash: one trailing "/" does not count
+	foldCase    bool                // caseInsensitive: compare case-folded paths
 	methods     map[string]struct{} // nil = any method
 	queryEquals map[string]string
 }
@@ -43,13 +47,30 @@ func compileGuard(g model.GuardMiddleware) guard {
 		if len(t.QueryEquals) > 0 {
 			c.hasQueryEquals = true
 		}
-		if len(t.Paths) > 0 {
-			gt.paths = map[string]struct{}{}
-			for _, p := range t.Paths {
-				// Match against the same canonical form the router produces, so a
-				// request cannot present "/login/." or "/x/../login" to slip past
-				// a guard whose trigger is "/login".
-				gt.paths[cleanPath(p)] = struct{}{}
+		gt.anyPath = len(t.Paths) == 0
+		gt.foldCase = t.CaseInsensitive
+		gt.trimSlash = t.PathMatch == model.GuardPathTrailingSlash
+		for _, p := range t.Paths {
+			// Match against the same canonical form the router produces, so a
+			// request cannot present "/login/." or "/x/../login" to slip past
+			// a guard whose trigger is "/login".
+			p = cleanPath(p)
+			if gt.foldCase {
+				p = foldPathCase(p)
+			}
+			switch t.PathMatch {
+			case "", model.GuardPathExact, model.GuardPathTrailingSlash:
+				if gt.trimSlash {
+					p = trimTrailingSlash(p)
+				}
+				if gt.paths == nil {
+					gt.paths = map[string]struct{}{}
+				}
+				gt.paths[p] = struct{}{}
+			default:
+				// prefix. Validation refuses any other value; one that got past
+				// it takes the mode that denies the most.
+				gt.prefixes = append(gt.prefixes, normalizeLocationPrefix(p))
 			}
 		}
 		if len(t.Methods) > 0 {
@@ -68,11 +89,50 @@ func compileGuard(g model.GuardMiddleware) guard {
 	return c
 }
 
-func (t guardTrigger) matches(r *http.Request) bool {
-	if t.paths != nil {
-		if _, ok := t.paths[r.URL.Path]; !ok {
-			return false
+// matchesPath reports whether the cleaned, decoded request path is one the
+// trigger covers.
+func (t guardTrigger) matchesPath(p string) bool {
+	if t.anyPath {
+		return true
+	}
+	if t.foldCase {
+		p = foldPathCase(p)
+	}
+	for _, prefix := range t.prefixes {
+		if underPathPrefix(p, prefix) {
+			return true
 		}
+	}
+	if t.trimSlash {
+		p = trimTrailingSlash(p)
+	}
+	_, ok := t.paths[p]
+	return ok
+}
+
+// foldPathCase maps a path to the form caseInsensitive triggers compare. Upper
+// then lower also folds the letters that only one of the two mappings joins
+// (U+017F and "s", U+212A and "k", U+0131 and "i"), because a backend may use
+// either one.
+func foldPathCase(p string) string { return strings.ToLower(strings.ToUpper(p)) }
+
+// trimTrailingSlash drops trailing slashes, leaving the root path alone.
+func trimTrailingSlash(p string) string {
+	if t := strings.TrimRight(p, "/"); t != "" {
+		return t
+	}
+	return p
+}
+
+// underPathPrefix reports whether p is prefix or lies below it on a segment
+// boundary. prefix is in the form normalizeLocationPrefix returns.
+func underPathPrefix(p, prefix string) bool {
+	return prefix == "/" || p == prefix || strings.HasPrefix(p, prefix+"/")
+}
+
+func (t guardTrigger) matches(r *http.Request) bool {
+	if !t.matchesPath(r.URL.Path) {
+		return false
 	}
 	if t.methods != nil {
 		// Trigger methods are stored upper-cased; net/http passes the method

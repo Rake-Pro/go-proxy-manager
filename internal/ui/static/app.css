@@ -519,6 +519,14 @@ input.field:disabled, select.field:disabled, textarea.field:disabled { backgroun
 select.field { appearance:none; padding-right:30px; background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='none' stroke='%236a6e73' stroke-width='1.6' d='M3.5 6l4.5 4.5L12.5 6'/%3E%3C/svg%3E"); background-repeat:no-repeat; background-position:right 8px center; background-size:14px; }
 input[type="checkbox"], input[type="radio"] { accent-color:var(--brand); }
 
+/* hidden certificate text: one line with Show and Replace in place of the text */
+.pem-bar { display:flex; align-items:center; flex-wrap:wrap; gap:8px; padding:6px 8px; background:var(--raised); border:1px solid var(--border); font-size:13.5px; color:var(--muted); }
+.pem-bar .pem-sum { flex:1 1 220px; min-width:0; }
+.pem-bar + textarea.field { margin-top:8px; }
+.pem-bar.field-flagged { border-color:var(--err); }
+.pem-doc-bar { margin-bottom:8px; }
+.code-head .code-acts { display:inline-flex; align-items:center; gap:8px; }
+
 /* capability-gated controls (e.g. geo rules with no GeoIP DB loaded) */
 .cap-disabled { opacity:.55; cursor:not-allowed; }
 .cap-disabled input, .cap-disabled select, .cap-disabled button { cursor:not-allowed; }
@@ -725,7 +733,9 @@ details.fold[open] > summary { margin-bottom:12px; }
 .editor-error { display:flex; gap:10px; align-items:flex-start; margin-bottom:16px; padding:12px 16px; font-size:14px; background:var(--err-bg); border-top:2px solid var(--err); color:var(--text); }
 .editor-error .ee-body { flex:1 1 auto; min-width:0; }
 .editor-error .ee-title { font-weight:700; margin-bottom:3px; }
-.editor-error .ee-msg { color:var(--muted); word-break:break-word; }
+.editor-error .ee-msg { color:var(--muted); word-break:break-word; white-space:pre-line; }
+.editor-error .ee-advice { margin-top:7px; }
+.editor-error .ee-advice ul { margin:4px 0 0; padding-left:18px; }
 .editor-error .ee-jump { margin-top:7px; }
 .editor-error .ee-close { background:transparent; border:0; color:var(--muted); cursor:pointer; font-size:15px; line-height:1; padding:2px 4px; }
 .field-flagged, .field-flagged.field { border-color:var(--err) !important; border-bottom-width:2px !important; }

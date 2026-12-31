@@ -30,7 +30,7 @@ access list attached, everything else still reaches the host.
 | Send `/api` to a different backend | [`locations`](../reference/config/proxy-host.md) | Longest prefix |
 | Let one network reach only `/health` | Access-list rule `paths` | Exact, allow-only |
 | Let a second, separately kept list widen a host (a prober list beside the LAN list) | `accessListsMode: any` on the host, see [Composing access lists](../reference/config/access-list.md#access-list-composing) | Each list keeps its own rules, `paths` included |
-| Block `POST /login` except from the LAN | [`guard` middleware](../reference/config/middleware.md) | Exact |
+| Block `POST /login` except from the LAN | [`guard` middleware](../reference/config/middleware.md) | Exact by default; per trigger also ignoring a trailing slash, by prefix, or without letter case |
 | Answer scanner paths (`/.env`, `*.php`, `.git`) with a `404` by default, before the access list, bouncer, authentication and the upstream | [Path block list](../reference/config/settings/path-block.md): `settings.pathBlock` fleet-wide, a `path-block` middleware per host | Extension, whole segment or glob, case-insensitive |
 | Fix a path the client got wrong | [`rewrite` middleware](../reference/config/middleware.md) | Exact, prefix or regex, upstream-facing |
 
@@ -44,8 +44,8 @@ an exact match that misses fails **closed** for an allow rule and would fail
 
 Exact means byte-exact on the normalized path: case-sensitive, trailing slash
 significant. A guard only holds when the backend is as strict about the path as
-the trigger is; see the note under
-[GuardTrigger](../reference/config/middleware.md#guardtrigger-guardtriggers).
+the trigger is; `pathMatch` and `caseInsensitive` widen a trigger to match one
+that is not ([Path matching](../reference/config/middleware.md#guard-path-matching)).
 
 ## Four ways to not serve a host
 

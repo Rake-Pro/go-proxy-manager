@@ -171,11 +171,13 @@ func analyticsActive() bool {
 // lifecycle is unchanged.
 type countingBody struct {
 	io.ReadCloser
-	n int64
+	// n is atomic: an upstream that answers before it has read the whole body
+	// leaves the transport reading while the request is recorded.
+	n atomic.Int64
 }
 
 func (b *countingBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
-	b.n += int64(n)
+	b.n.Add(int64(n))
 	return n, err
 }

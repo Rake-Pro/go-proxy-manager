@@ -291,6 +291,65 @@ func TestExchange_RequireVerifiedEmail(t *testing.T) {
 	}
 }
 
+// EndSessionURL: the endpoint discovery publishes, its own query kept, with the
+// client id and the return URL added; none when the provider publishes none or
+// something that is not an absolute http(s) URL.
+func TestEndSessionURL(t *testing.T) {
+	const back = "https://app.example.com/bye?a=1&b=2"
+	for _, tc := range []struct {
+		name string
+		meta any
+		want string // "" = no endpoint
+	}{
+		{"published", "https://idp.example.com/end", "https://idp.example.com/end"},
+		{"published with a query", "https://idp.example.com/end?tenant=a", "https://idp.example.com/end?tenant=a"},
+		{"not published", nil, ""},
+		{"empty", "", ""},
+		{"relative", "/end", ""},
+		{"no host", "https:///end", ""},
+		{"other scheme", "javascript:alert(1)", ""},
+		{"not a string", 7, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var srv *httptest.Server
+			srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				doc := map[string]any{"issuer": srv.URL, "authorization_endpoint": srv.URL + "/a", "token_endpoint": srv.URL + "/t", "jwks_uri": srv.URL + "/j"}
+				if tc.meta != nil {
+					doc["end_session_endpoint"] = tc.meta
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(doc)
+			}))
+			defer srv.Close()
+			c, err := New(context.Background(), baseConfig(srv.URL))
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, ok := c.EndSessionURL(back)
+			if ok != (tc.want != "") {
+				t.Fatalf("EndSessionURL = %q, %v", got, ok)
+			}
+			if !ok {
+				return
+			}
+			u, err := url.Parse(got)
+			if err != nil {
+				t.Fatal(err)
+			}
+			q := u.Query()
+			if q.Get("client_id") != testClientID || q.Get("post_logout_redirect_uri") != back {
+				t.Fatalf("query %v", q)
+			}
+			q.Del("client_id")
+			q.Del("post_logout_redirect_uri")
+			u.RawQuery = q.Encode()
+			if u.String() != tc.want {
+				t.Fatalf("got %s, want %s plus the two parameters", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestGenerators(t *testing.T) {
 	s1, err := NewState()
 	if err != nil || s1 == "" {

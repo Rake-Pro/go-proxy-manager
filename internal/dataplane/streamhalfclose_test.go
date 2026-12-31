@@ -493,7 +493,7 @@ func TestTCPStreamHalfCloseReleasesSlotOnce(t *testing.T) {
 // EOF ends the pair at once, not after the linger bound.
 func TestTCPStreamHalfCloseFallsBackWithoutCloseWrite(t *testing.T) {
 	addr, conns := acceptingBackend(t)
-	f := &tcpForwarder{perSource: map[string]int{}, linger: time.Hour}
+	f := &tcpForwarder{perSource: map[string]int{}, perHost: map[string]int{}, linger: time.Hour}
 	f.routes.Store(&streamRoutes{def: &streamTarget{name: "s", addr: addr}})
 	server, client := net.Pipe()
 	done := make(chan struct{})

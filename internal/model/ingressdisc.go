@@ -213,6 +213,11 @@ type IngressHostTemplate struct {
 	// rebuilt away on the next reconcile.
 	PathBlock string `json:"pathBlock,omitempty" yaml:"pathBlock,omitempty"`
 
+	// AccessLog is stamped onto every derived host, exactly as
+	// ProxyHost.AccessLog, so the path redaction of a discovery-managed host is
+	// not rebuilt away on the next reconcile.
+	AccessLog *HostAccessLog `json:"accessLog,omitempty" yaml:"accessLog,omitempty"`
+
 	// SecurityHeaders is applied verbatim to every derived host, exactly as on a
 	// hand-written ProxyHost, and for the same reason StripResponseHeaders is:
 	// without it a per-host securityHeaders override on a discovery-managed host
@@ -684,7 +689,7 @@ func (d IngressDiscoverySettings) Validate() error {
 	if d.APIURL != "" {
 		u, err := url.Parse(d.APIURL)
 		if err != nil || u.Scheme != "https" || u.Host == "" {
-			return fmt.Errorf("ingressDiscovery.apiURL: must be an absolute https URL, got %q", d.APIURL)
+			return fmt.Errorf("ingressDiscovery.apiURL: must be an absolute https URL, got %q", RedactURL(d.APIURL))
 		}
 	}
 	// An explicit file is confined like a ${FILE:} reference: inside the
@@ -885,6 +890,7 @@ func (t IngressHostTemplate) refErrors(cfg Config, owner string) []error {
 		AccessListsMode:      t.AccessListsMode,
 		StripResponseHeaders: t.StripResponseHeaders,
 		PathBlock:            t.PathBlock,
+		AccessLog:            t.AccessLog,
 		SecurityHeaders:      t.SecurityHeaders,
 		Locations:            t.Locations,
 		TrustedProxies:       t.TrustedProxies,
@@ -921,7 +927,13 @@ func (t IngressHostTemplate) refErrors(cfg Config, owner string) []error {
 		if msg == shape || !strings.HasPrefix(msg, prefix) {
 			continue
 		}
-		out = append(out, errors.New(owner+"."+strings.TrimPrefix(msg, prefix)))
+		msg = owner + "." + strings.TrimPrefix(msg, prefix)
+		var ref *RefError
+		if !errors.As(e, &ref) {
+			out = append(out, errors.New(msg))
+			continue
+		}
+		out = append(out, &RefError{Field: owner + "." + ref.Field, Object: ref.Object, text: msg})
 	}
 	return out
 }
@@ -1021,6 +1033,9 @@ func (t IngressHostTemplate) validateWith(path string, requireUpstream bool) err
 		return fmt.Errorf("ingressDiscovery.%s.%w", path, err)
 	}
 	if err := validatePathBlockSwitch(t.PathBlock); err != nil {
+		return fmt.Errorf("ingressDiscovery.%s.%w", path, err)
+	}
+	if err := t.AccessLog.validate(); err != nil {
 		return fmt.Errorf("ingressDiscovery.%s.%w", path, err)
 	}
 	if err := validateSecurityHeaders(t.SecurityHeaders); err != nil {

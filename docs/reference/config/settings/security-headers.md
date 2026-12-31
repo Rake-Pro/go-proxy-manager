@@ -1,12 +1,14 @@
 # Settings: security headers and response-header stripping
 
-The two halves of one mechanism: response headers gpm adds, and response
-headers gpm removes from what an upstream sent.
+Fleet-wide header rules: response headers gpm adds, response headers gpm removes
+from what an upstream sent, and identity request headers gpm removes from what a
+client sent.
 
 | Field | Type | Notes |
 |-------|------|-------|
 | <span id="settings-security-headers"></span> `securityHeaders` | map[string]string \| map[string]{value,scope} | Fleet-default response headers, each with a per-header `scope` (`all` default / `generated-only` / `proxied-only`) selecting whether it lands on gpm-generated responses, proxied upstream responses, or both. Value is a bare string (scope `all`) or a `{value, scope}` object. A [ProxyHost](../proxy-host.md)'s own `securityHeaders` merges over this per key. Empty (default) ships nothing. Full reference below. |
 | <span id="settings-strip-response-headers"></span> `stripResponseHeaders` | []string | Fleet-default list of response headers removed from what an upstream sends (`Server`, `X-Powered-By`, ...). Case-insensitive; a [ProxyHost](../proxy-host.md)'s own list is the **union** with this one. Empty (default) strips nothing. See [StripResponseHeaders](#strip-response-headers-section) below. |
+| <span id="settings-strip-identity-headers"></span> `stripIdentityHeaders` | []string | More request header names no client may assert, added to the [built-in identity list](../../../concepts/request-pipeline.md#identity-headers) on every proxy host. At most 64. Empty (default) adds nothing. See [StripIdentityHeaders](#strip-identity-headers-section) below. |
 
 A configurable set of response headers gpm emits on the responses **it**
 generates, at the same response layer HSTS is emitted. It closes an audit gap:
@@ -253,3 +255,33 @@ mutations).
 - Empty (the default) strips nothing, so an existing deployment is unchanged.
 
 ---
+
+<span id="strip-identity-headers-section"></span>
+
+## StripIdentityHeaders (`settings.stripIdentityHeaders`)
+
+For a backend that trusts an identity header the
+[built-in list](../../../concepts/request-pipeline.md#identity-headers) does not
+name. Without an entry here, a client can send that header itself and be taken
+for any user.
+
+```yaml
+# settings.yaml
+stripIdentityHeaders:
+  - X-Tenant-User
+  - X-Tenant-Groups
+```
+
+- **Where.** Every proxy host, on every route and before any gate runs. There is no per-host list; a [headers middleware](../middleware.md)'s `removeRequest` covers one host.
+- **Spelling.** Case-insensitive, and `_` counts as `-`: one entry removes `X-Tenant-User`, `x-tenant-user` and `X_Tenant_User`.
+- **Who may still send it.** A peer in the `forwardAuth.trustedProxies` of an identity provider the host uses, as for the built-in names. `settings.trustedProxies` does not grant this.
+- **What a gate sets arrives.** A header a gate asserts itself (for example through `authRequest.copyHeaders`) reaches the upstream even when its name is listed.
+- **It takes effect on reload.**
+
+| Refused at validation | Why |
+|---|---|
+| A name that is not a header-name token, or is listed twice (`_` counts as `-`) | It is a mistake |
+| `Host`, `Cookie`, `Authorization`, `Accept`, `Accept-Encoding`, `Expect`, `Origin`, `Range`, `Content-*`, `If-*`, `Sec-*` | The request, its credentials or the WebSocket handshake would break |
+| `Connection`, `Proxy-Connection`, `Keep-Alive`, `Proxy-Authenticate`, `Proxy-Authorization`, `TE`, `Trailer`, `Transfer-Encoding`, `Upgrade` | Hop-by-hop; the proxy handles them |
+| `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `X-Real-IP` | gpm writes them itself |
+| `X-CSRF-Token`, `X-Authentik-Csrf` | The admin UI and Authentik need them behind gpm |

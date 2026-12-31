@@ -220,10 +220,13 @@ func renderTemplate(tmpl *template.Template, status int, host, requestID string)
 	return buf.Bytes(), nil
 }
 
-// routedHostKey carries the inbound request's routed host name onto the
-// outbound request the reverse proxy builds (see newProxyWith), whose own Host
-// is the one sent upstream and may differ (upstream.hostHeader).
-type routedHostKey struct{}
+// inboundKey carries the inbound request's routed host name and its path onto
+// the outbound request the reverse proxy builds (see newProxyWith), whose own
+// Host is the one sent upstream and may differ (upstream.hostHeader), and whose
+// path starts with the upstream base path.
+type inboundKey struct{}
+
+type inbound struct{ host, path string }
 
 // maxErrorPageHost is the longest request host an error page prints: the
 // longest DNS name. Anything longer is not a name gpm routes.
@@ -240,8 +243,8 @@ func errorPageHost(r *http.Request) string {
 	if r == nil {
 		return ""
 	}
-	if h, ok := r.Context().Value(routedHostKey{}).(string); ok {
-		return h
+	if in, ok := r.Context().Value(inboundKey{}).(inbound); ok {
+		return in.host
 	}
 	return routedHost(r.Host)
 }

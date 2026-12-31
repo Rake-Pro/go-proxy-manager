@@ -953,6 +953,12 @@ const ENUM_LABELS = {
     'error-page': 'The configured error page',
     'plain': 'A plain-text body',
   },
+  guardPathMatch: {
+    '': 'Exact path (default)',
+    'exact': 'Exact path',
+    'trailing-slash': 'Exact path, a trailing slash ignored',
+    'prefix': 'The path and everything below it',
+  },
   pathBlockSwitch: {
     'inherit': 'Apply the fleet path block list (default)',
     'off': 'Do not apply the fleet path block list',
@@ -1033,7 +1039,7 @@ async function api(path, opts) {
     if (data && typeof data === 'object' && data.error) msg = data.error;
     else if (typeof data === 'string' && data) msg = data;
     else msg = `Request failed (${res.status})`;
-    const err = new Error(msg);
+    const err = new Error(maskPem(msg).text);
     err.status = res.status;
     throw err;
   }
@@ -1142,7 +1148,8 @@ function pathsFromHints(root) {
   });
 }
 function errorFieldFor(msg) {
-  const m = ERROR_PATH_RE.exec(String(msg || ''));
+  // A value settings holds is reported as "settings: <path>: ...".
+  const m = ERROR_PATH_RE.exec(String(msg || '').replace(/^settings:\s+/, ''));
   if (!m) return null;
   // A conflict can be reported against the OTHER object ("proxy host \"b\":
   // domains: ... claimed by \"a\"" while editing "a"); flagging this page's
@@ -1171,6 +1178,8 @@ function errorFieldFor(msg) {
 }
 function focusErrorField(target) {
   if (!target || !target.el) return;
+  // A masked certificate field is hidden: its Show and Replace bar stands in.
+  if (target.el.hidden && target.el._pemBar) target = Object.assign({}, target, { el: target.el._pemBar });
   target.el.classList.add('field-flagged');
   revealTabPanel(target.el);
   try { target.el.scrollIntoView({ block: 'center', behavior: 'smooth' }); } catch (e) { target.el.scrollIntoView(); }
@@ -1193,6 +1202,31 @@ function invalidTarget(t) {
   const lab = fg && fg.querySelector('label');
   return { el, path: (el.dataset && el.dataset.path) || '', label: (lab && lab.textContent.trim()) || el.getAttribute('aria-label') || 'field' };
 }
+// What to do about a refusal whose text names the cause but not where in this
+// UI it is fixed: [pattern, markup or function of the message], the first match
+// is added under the server's message. The markup is fixed text, never data
+// from the error.
+const ADMIN_SIGN_IN_LINK = '<a href="#/settings/general">Settings &gt; General</a>';
+// The server refuses a write after which nobody could sign in to the panel, and
+// says for each listed provider why it does not work. Fixing one is enough.
+function lockoutAdvice(msg) {
+  const fixes = [];
+  if (/which does not exist|whose type is/.test(msg)) fixes.push(`Keep an OIDC provider that works: add it under <a href="#/identity">Identity Providers</a> and list it under ${ADMIN_SIGN_IN_LINK}, Single sign-on providers.`);
+  if (/its roleMapping gives no user a role/.test(msg)) fixes.push('Give a listed provider a role mapping with an admin group, under <a href="#/identity">Identity Providers</a>.');
+  if (/externalBaseURL must be configured/.test(msg)) fixes.push(`Set Public URL of this panel under ${ADMIN_SIGN_IN_LINK}.`);
+  fixes.push(`Turn Local sign-in on and Require SSO for admins off under ${ADMIN_SIGN_IN_LINK}.`);
+  return `After this change nobody could sign in to this panel. Do one of these first:<ul>${fixes.map((f) => `<li>${f}</li>`).join('')}</ul>`;
+}
+const ERROR_ADVICE = [
+  [/^(revert refused, config at|restore refused)[\s\S]*\bnobody could sign in to the admin panel/, 'In that version no listed identity provider could sign an admin in, and local sign-in is off. Pick another version, or revert single objects instead.'],
+  [/\bnobody could sign in to the admin panel/, lockoutAdvice],
+  [/\bthe config repository is locked by another git process/, 'What you entered is fine and nothing was changed: another git command is running in the config directory, or a crash left its lock behind. Try again in a moment; gpm removes a leftover lock once it is 90 seconds old.'],
+  [/: unknown fields?$/, 'This page sent a settings key this server does not have, and nothing was saved. Reload the page: gpm was probably upgraded or rolled back after it was opened.'],
+];
+function errorAdvice(msg) {
+  const hit = ERROR_ADVICE.find(([re]) => re.test(msg));
+  return hit ? (typeof hit[1] === 'function' ? hit[1](msg) : hit[1]) : '';
+}
 // showSaveError(e, title) renders the banner and returns it. Call clearEditorError()
 // at the top of every save handler so a stale failure never outlives its cause.
 function showSaveError(e, title, field) {
@@ -1209,6 +1243,7 @@ function showSaveError(e, title, field) {
   banner.innerHTML = `<div class="ee-body">
       <div class="ee-title">${esc(title || 'Could not save')}</div>
       <div class="ee-msg">${esc(msg)}</div>
+      ${errorAdvice(msg) ? `<div class="ee-advice">${errorAdvice(msg)}</div>` : ''}
       ${target ? `<div class="ee-jump"><button class="btn ghost sm" type="button" id="ee-jump">Go to ${target.path ? `<span class="mono">${esc(target.path)}</span>` : esc(target.label)}</button></div>` : ''}
     </div>
     <button class="ee-close" type="button" aria-label="Dismiss">&times;</button>`;
@@ -1952,6 +1987,8 @@ const RO_WRITE_CONTROLS = [
   // Clone leads to an editor whose Save a read-only caller cannot use, so it is
   // gated like the proxy host band's Clone.
   '#ed-clone', '#ct-clone',
+  // Replacing stored certificate text is an edit; showing it is not.
+  '.pem-replace',
   // The Proxy Hosts bulk bar issues ordinary PUTs, so it is a write control
   // like any other even though its buttons are styled ghost.
   '[data-bulk]',
@@ -2542,6 +2579,63 @@ function cidrHit(ip, cidr) {
     if ((net[i] & mask) !== (addr[i] & mask)) return false;
   }
   return true;
+}
+// The address syntax a write may add, as model.isHostOrIP, isHostName,
+// isRedirectTarget and isBareEmail check it. The server is authoritative; this
+// only puts its complaint on the field before the round trip.
+//
+// A hostname is ASCII letters, digits, "-", "_" and ".", with a letter or digit
+// in it, within the lengths of DNS. It is not checked for well-formed DNS: "app-"
+// is a container name.
+const HOST_SYNTAX_RE = /^(?=.*[A-Za-z0-9])[A-Za-z0-9_-]{0,63}(?:\.[A-Za-z0-9_-]{0,63})*$/;
+// A redirect's path, query or fragment: printable, no white space or markup, and
+// nothing that shows as nothing.
+const URL_TAIL_RE = new RegExp('^(?:(?![<>"]|\\p{Default_Ignorable_Code_Point}|\\p{Variation_Selector}|\\p{Bidi_Control})[\\p{L}\\p{M}\\p{N}\\p{P}\\p{S}])+$', 'u');
+const EMAIL_ATOM = "[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+";
+const EMAIL_LABEL = '[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?';
+const EMAIL_RE = new RegExp(`^${EMAIL_ATOM}(?:\\.${EMAIL_ATOM})*@(${EMAIL_LABEL}(?:\\.${EMAIL_LABEL})*)$`);
+// An IP literal as the server parses it: a dotted part stands last and has no
+// leading zeros.
+function isIP(s) { return !!ipBytes(s) && s.trim() === s && !/\..*:|(^|[.:])0\d+\.|\.0\d+$/.test(s); }
+function isHostName(h) {
+  const n = h.replace(/\.$/, '');
+  return n.length <= 253 && HOST_SYNTAX_RE.test(n);
+}
+function isHostOrIP(h) {
+  if (h.indexOf(':') === -1) return isHostName(h);
+  const m = /^([^%]+)(%[A-Za-z0-9_.-]+)?$/.exec(h);
+  return !!m && isIP(m[1]);
+}
+function isRedirectTarget(t) {
+  const i = t.search(/[/?#]/);
+  if (i !== -1) {
+    if (!URL_TAIL_RE.test(t.slice(i))) return false;
+    t = t.slice(0, i);
+  }
+  const isPort = (p) => /^\d+$/.test(p) && Number(p) <= 65535;
+  if (t[0] === '[') {
+    const m = /^\[([^\]%]*)\](?::(.*))?$/.exec(t);
+    return !!m && m[1].indexOf(':') !== -1 && isIP(m[1]) && (m[2] === undefined || isPort(m[2]));
+  }
+  const c = t.indexOf(':');
+  if (c === -1) return isHostName(t);
+  const host = t.slice(0, c), port = t.slice(c + 1);
+  // Port 0 passes behind an IP address only.
+  return isPort(port) && (Number(port) > 0 ? isHostName(host) : isIP(host));
+}
+function isBareEmail(e) { const m = EMAIL_RE.exec(e); return !!m && m[1].length <= 253; }
+const ADDRESS_RULES = {
+  host: [isHostOrIP, 'a hostname or an IP address (no scheme, port, path or brackets)'],
+  name: [isHostName, 'a hostname (no scheme, port or path)'],
+  redirect: [isRedirectTarget, 'a hostname or an IP address, optionally followed by :port and a path'],
+  email: [isBareEmail, 'a bare email address such as admin@example.com'],
+};
+// '' when v may be saved, else the complaint. held lists the values the stored
+// object already has: the server keeps accepting those, so this does too.
+function addressProblem(kind, v, held) {
+  if (!v || arr(held).indexOf(v) !== -1 || ADDRESS_RULES[kind][0](v)) return '';
+  const ascii = kind === 'email' || /^[\x00-\x7f]*$/.test(v.split(/[/?#]/)[0]);
+  return `"${v}" must be ${ADDRESS_RULES[kind][1]}${ascii ? '' : '; write an internationalised name in its "xn--" form'}.`;
 }
 // True when the list trusts every peer, which makes every IP rule spoofable.
 function hasWildcardProxy(list) {
@@ -3134,6 +3228,48 @@ function pathBlockSwitchValue(el, stored) {
   if (el.value === 'off') return 'off';
   return stored === 'inherit' ? 'inherit' : undefined;
 }
+// optionalBlock is the optional settings block to send after its one rendered
+// key was edited: value over the stored block, whose other keys survive.
+// undefined leaves the block out; a stored empty block stays as it is.
+function optionalBlock(stored, key, value) {
+  const b = Object.assign({}, stored);
+  if (value) b[key] = value; else delete b[key];
+  if (Object.keys(b).length) return b;
+  return stored && !(key in stored) ? stored : undefined;
+}
+// accessLog.redactPaths, on a proxy host, a discovery template and a discovery
+// profile. redactPathError mirrors model.HostAccessLog.validate for one
+// prefix: '' when it is fine, else the complaint.
+const REDACT_MAX_PATHS = 64;
+const REDACT_MAX_BYTES = 256;
+function redactPathError(p) {
+  const bytes = new TextEncoder().encode(p).length;
+  if (bytes > REDACT_MAX_BYTES) return `must be at most ${REDACT_MAX_BYTES} bytes, got ${bytes}`;
+  if (!p) return 'must not be empty';
+  if (p[0] !== '/') return 'must start with "/"';
+  if (p.trim() !== p) return 'must not end in white space';
+  if (/[?#%\\;]/.test(p)) return 'must be a plain path prefix without "?", "#", "%", "\\" or ";" (it is compared with the decoded path)';
+  const segs = p === '/' ? [] : p.replace(/\/$/, '').split('/').slice(1);
+  if (segs.some((x) => x === '' || x === '.' || x === '..')) return 'must not contain "//", "." or ".." segments';
+  return '';
+}
+// The accessLog block to send for one chip list, laid over the stored one;
+// null once showInvalid has flagged a prefix.
+function accessLogValue(ctl, el, stored) {
+  const paths = ctl.get();
+  if (paths.length > REDACT_MAX_PATHS) {
+    showInvalid('Too many path prefixes', `Paths hidden in the access log: at most ${REDACT_MAX_PATHS} entries, got ${paths.length}.`, el);
+    return null;
+  }
+  for (const p of paths) {
+    const err = redactPathError(p);
+    if (err) { showInvalid('Invalid path prefix', `Paths hidden in the access log: "${p}" ${err}.`, el); return null; }
+  }
+  return optionalBlock(stored, 'redactPaths', paths.length ? paths : undefined);
+}
+function redactSummary(paths) {
+  return paths.length ? plural(paths.length, 'path prefix hidden', 'path prefixes hidden') : 'full paths recorded';
+}
 // pathBlockSummary is a path block spec as one line: "3 extensions, 2 names".
 function pathBlockSummary(pb) {
   pb = pb || {};
@@ -3216,10 +3352,15 @@ function upstreamExtraHtml(p, up, pinPath) {
       </div>
     </div>
     <div class="field-group"><label>Pinned certificate SHA-256</label>
-      <textarea class="field mono" id="${p}-uppins" data-hint="proxyHost.upstream.tls.pinnedCertSHA256"${pinPath ? ` data-path="${esc(pinPath)}"` : ''} rows="2" spellcheck="false" placeholder="AB:CD:...:EF (one per line, or comma separated)">${esc(upstreamPins(up).join('\n'))}</textarea>
+      <textarea class="field mono" id="${p}-uppins" data-hint="proxyHost.upstream.tls.pinnedCertSHA256"${pinPath ? ` data-path="${esc(pinPath)}"` : ''} rows="2" spellcheck="false" placeholder="${PINS_PLACEHOLDER}">${esc(upstreamPins(up).join('\n'))}</textarea>
       <div class="hint" id="${p}-uppins-hint"></div>
     </div>`;
 }
+// The two states of a certificate pin field, on an upstream and on the
+// Pi-hole of DNS sync.
+const PINS_PLACEHOLDER = 'AB:CD:...:EF (one per line, or comma separated)';
+const PINS_HINT = 'Trust exactly these certificates instead of verifying the chain and name. Read it with openssl x509 -noout -fingerprint -sha256. Two pins let you rotate a certificate.';
+function pinList(text) { return text.split(/[\s,]+/).map((x) => x.trim()).filter(Boolean); }
 const HOSTHEADER_HINTS = {
   '': 'The upstream sees the hostname the client asked for. This is the default and suits almost every app.',
   'upstream': 'The upstream sees its own address (host:port). Use it for an app that keys its virtual host off its own address.',
@@ -3243,7 +3384,7 @@ function wireUpstreamExtra(p, schemeSel, orig) {
     const https = !schemeSel || schemeSel.value === 'https';
     pins.disabled = !https;
     $('#' + p + '-uppins-hint').textContent = https
-      ? 'Trust exactly these certificates instead of verifying the chain and name. Read it with openssl x509 -noout -fingerprint -sha256. Two pins let you rotate a certificate.'
+      ? PINS_HINT
       : 'Only used with https. Pins are not sent while the scheme is http.';
   }
   sel.addEventListener('change', sync);
@@ -3271,12 +3412,409 @@ function wireUpstreamExtra(p, schemeSel, orig) {
       }
       const tls = Object.assign({}, origTls);
       delete tls.pinnedCertSHA256;
-      const list = pins.value.split(/[\s,]+/).map((x) => x.trim()).filter(Boolean);
+      const list = pinList(pins.value);
       if (!pins.disabled && list.length) tls.pinnedCertSHA256 = list;
       if (Object.keys(tls).length) out.tls = tls;
       return out;
     },
   };
+}
+
+// ---------- certificate text ----------
+// Certificate text that came from the server (caPEM and crlPEM of a client CA,
+// acme.caBundle of a certificate, the same values inside a YAML document or a
+// diff) is shown as one summary line until the operator asks for it. Until then
+// the text itself is not in the page. This is display only: the API returns the
+// text to every client that may read the object. A secret the server redacts as
+// *** is a separate matter and is never touched here.
+//
+// The rule fails toward hiding, in three layers (maskPem):
+//   1. The value of a certificate key (caPEM, crlPEM, caKeyPEM, caBundle) is
+//      hidden whole, whatever it holds.
+//   2. Everything from a BEGIN to its END marker is hidden, wherever it stands.
+//   3. A diff hunk can start inside a value, with its key out of view. In a file
+//      that may hold certificate text, every line that is not a key, a list item
+//      or a comment is hidden; in the files of other objects, long encoded lines.
+const PEM_BLOCK_RE = /-{3,5}\s*BEGIN\s+(.*?)-{3,5}[\s\S]*?-{3,5}\s*END\s+\1-{3,5}/gi;
+const PEM_LABEL_RE = /CERTIFICATE|PKCS|(?:^|[^a-z])(?:CRL|KEY)(?:[^a-z]|$)/i;
+const PEM_KEY_RE = /(^|[\s{,-])(["']?)(?:caPEM|crlPEM|caKeyPEM|caBundle)\2\s*:(?=[\s"']|$)/gi;
+// The files that hold no certificate field: objects of the other kinds, settings
+// and gpm's own ledgers. Any other path counts as one that may.
+const NO_CERT_FILE = '(?:(?:proxy-hosts|redirect-hosts|stream-hosts|parked-hosts|dead-hosts|upstream-groups|access-lists|middlewares|identity-providers|dns-providers|api-tokens)/[A-Za-z0-9._-]+|settings|dns-ledger|access-list-sources)\\.yaml';
+const NO_CERT_DIFF_RE = new RegExp(`^diff (?:--git a/${NO_CERT_FILE} b/${NO_CERT_FILE}|--(?:cc|combined) ${NO_CERT_FILE})$`);
+const PEM_BODY_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+// One line of a block on its own: 40 or more base64 characters. A block may hold
+// blanks between them; such a line also needs a digit and both letter cases, so
+// that a sentence is not taken for one.
+// In a quoted YAML value the line also holds escapes ("\n" and a final "\").
+function isLongBase64(t) {
+  if (/\\(?:[nrt]|$)/.test(t) && /[A-Za-z0-9+/]{40}/.test(t.replace(/\\(?:[nrt]|$)/g, ''))) return true;
+  if (PEM_BODY_RE.test(t)) return t.length >= 40;
+  const b = t.replace(/[ \t]/g, '');
+  return b.length >= 40 && PEM_BODY_RE.test(b) && /\d/.test(b) && /[a-z]/.test(b) && /[A-Z]/.test(b);
+}
+// A backslash before the colon is an escape of a quoted value, not a key.
+const YAML_KEY_RE = /^(\s*(?:- +)*)(?:"[^"\\]*"|'[^'\\]*'|[^\s"'#:\\][^\s:\\]*):(?=\s|$)/;
+// A value that says where the text is, or that there is none, and holds none.
+const NO_CERT_VALUE_RE = /^(["']?)(?:\$\{(?:ENV|FILE):[A-Za-z0-9_./-]{1,200}\}|\*\*\*|null|~|)\1$/;
+function byteSize(text) {
+  const bytes = new TextEncoder().encode(text).length;
+  return bytes < 1024 ? plural(bytes, 'byte', 'bytes') : (bytes / 1024).toFixed(1) + ' KiB';
+}
+// "1 block, 1.9 KiB". none names a text without a whole block.
+function pemSummary(text, none) {
+  const blocks = (text.match(PEM_BLOCK_RE) || []).length;
+  return `${blocks ? plural(blocks, 'block', 'blocks') : none}, ${byteSize(text)}`;
+}
+// The quote character a value is inside of at the end of s, or ''.
+function openQuote(s) {
+  let q = '';
+  for (let i = 0; i < s.length; i++) {
+    if (q === '"' && s[i] === '\\') i++;
+    else if (q) { if (s[i] === q) q = ''; } else if (s[i] === '"' || (s[i] === "'" && (i === 0 || /[\s:[{,(=]/.test(s[i - 1])))) q = s[i];
+  }
+  return q;
+}
+// Where the quoted value that s is inside of at from ends: the index of its
+// closing quote, or s.length when it goes on.
+function closeQuote(s, from, q) {
+  for (let i = from; i < s.length; i++) {
+    if (q === '"' && s[i] === '\\') i++;
+    else if (s[i] === q) { if (q === "'" && s[i + 1] === q) i++; else return i; }
+  }
+  return s.length;
+}
+// certValueScan hides the value of every certificate key in rows (see pemScan)
+// up to where YAML ends it: the closing quote of a quoted value, else the next
+// line that is not indented under the key.
+function certValueScan(rows, hide) {
+  let open = null; // {q}: inside a quoted value; {col, start}: indented under col
+  // The rest of row from index p on, where a value starts or goes on.
+  const value = (row, p, col) => {
+    const s = row.s;
+    const at = p + /^\s*/.exec(s.slice(p))[0].length;
+    const text = s.slice(at).trimEnd();
+    if (!text) { open = { col, start: true }; return s.length; }
+    if (/^[|>][0-9+-]{0,2}$/.test(text)) { open = { col }; return s.length; }
+    if (NO_CERT_VALUE_RE.test(text)) { open = { col }; return s.length; }
+    if (text[0] === '"' || text[0] === "'") {
+      const end = closeQuote(s, at + 1, text[0]);
+      if (end === s.length) open = { q: text[0] };
+      if (end === s.length || !NO_CERT_VALUE_RE.test(s.slice(at, end + 1))) hide(row.i, at + 1, end);
+      return end + 1;
+    }
+    hide(row.i, at, s.length);
+    open = { col };
+    return s.length;
+  };
+  rows.forEach((row) => {
+    const s = row.s;
+    const ind = s.search(/\S/);
+    if (ind === -1) { if (open) hide(row.i, 0, s.length); return; }
+    let at = 0;
+    if (open && open.q) {
+      at = closeQuote(s, 0, open.q);
+      hide(row.i, 0, at);
+      if (at === s.length) return;
+      open = null;
+      at++;
+    } else if (open && ind > open.col) {
+      const col = open.col;
+      if (open.start) { open = null; at = value(row, ind, col); if (!open) open = { col }; } else {
+        if (!NO_CERT_VALUE_RE.test(s.trim())) hide(row.i, ind, s.length);
+        return;
+      }
+    } else open = null;
+    for (;;) {
+      PEM_KEY_RE.lastIndex = at;
+      const m = PEM_KEY_RE.exec(s);
+      if (!m) return;
+      const k = YAML_KEY_RE.exec(s);
+      open = null;
+      at = value(row, m.index + m[0].length, k ? k[1].length : ind);
+    }
+  });
+}
+// strictScan is layer 3 for a file that may hold certificate text: such a file
+// has no other text that runs over several lines. A key, list item or comment
+// stays, unless what it holds is long and encoded itself. A placeholder always
+// stays, and paths, URLs and the EAB key ID are long by nature.
+const LONG_VALUE_KEY_RE = /(?:^|[\s"'-])(?:crlFile|caKeyFile|certFile|keyFile|directoryURL|kid)["']?:$/;
+function strictScan(rows, hide) {
+  const long = (v) => v.length > 600 || /[A-Za-z0-9+/=]{40}/.test(v.replace(/\\(?:[nrt]|$)/g, ''));
+  rows.forEach(({ i, s }) => {
+    const ind = s.search(/\S/);
+    if (ind === -1) return;
+    const lead = YAML_KEY_RE.exec(s) || /^\s*(?:- +|#+)/.exec(s);
+    if (!lead) {
+      if (!/^(?:-|---|\.\.\.|[\[\]{},]+)$/.test(s.trim())) hide(i, ind, s.length);
+      return;
+    }
+    const at = lead[0].length + /^\s*/.exec(s.slice(lead[0].length))[0].length;
+    const v = s.slice(at).trimEnd();
+    if (NO_CERT_VALUE_RE.test(v.replace(/,$/, ''))) return;
+    if (LONG_VALUE_KEY_RE.test(lead[0]) ? v.length > 600 : long(v)) hide(i, at, s.length);
+  });
+}
+// pemScan finds the certificate text between markers in rows ({i, s}:
+// consecutive lines of one document, or of one side of a diff hunk) and reports
+// it as hide(i, from, to).
+//
+// The rule fails toward hiding. From a BEGIN marker on, everything is hidden,
+// whatever characters it holds (trailing blanks, header lines, escapes), up to
+// the matching END marker. Without one it is hidden up to the end of the value:
+// the closing quote, or in YAML the next key that is not indented under it. An
+// END marker with no BEGIN above it (a hunk that starts inside a block) hides
+// what stands above it the same way.
+//
+// loose, given for a hunk only, gets a line that is long base64 and has neither
+// marker nor the start of its value in view: it may be the middle of a block.
+function pemScan(rows, yaml, hide, loose) {
+  const mark = /-{3,5}\s*(BEGIN|END)\s+(.*?)-{3,5}/gi;
+  // The next marker in s from an index on. Its label names certificate or key
+  // material: "---- BEGIN managed by tooling ----" is a comment.
+  const nextMark = (s, at) => {
+    mark.lastIndex = at;
+    for (let m = mark.exec(s); m; m = mark.exec(s)) {
+      if (PEM_LABEL_RE.test(m[2])) return m;
+      mark.lastIndex = m.index + 3; // its closing dashes can open the next one
+    }
+    return null;
+  };
+  const done = new Set(); // rows with something hidden
+  const put = (row, from, to) => { done.add(row); hide(row.i, from, to); };
+  let open = null; // the block being hidden: {label, quote, key, col}
+  let key = null; // the column of the last YAML key
+  rows.forEach((row, n) => {
+    const s = row.s;
+    const ind = s.search(/\S/);
+    if (ind === -1) { if (open) put(row, 0, s.length); return; }
+    const k = yaml ? YAML_KEY_RE.exec(s) : null;
+    if (open && !open.quote && k && (open.key !== null ? ind <= open.key : ind < open.col)) open = null;
+    if (!open && k) key = k[1].length;
+    let at = open ? ind : 0;
+    let from = at;
+    for (;;) {
+      if (!open) {
+        const m = nextMark(s, at);
+        if (!m) break;
+        at = m.index + m[0].length;
+        if (m[1].toUpperCase() === 'END') {
+          put(row, m.index - /[A-Za-z0-9+/=\\]*$/.exec(s.slice(0, m.index))[0].length, at);
+          for (let j = n - 1; j >= 0 && !done.has(rows[j]); j--) {
+            const up = rows[j].s;
+            const stop = yaml ? YAML_KEY_RE.test(up) && up.search(/\S/) < ind : up.trim() && !PEM_BODY_RE.test(up.trim());
+            if (stop) break;
+            put(rows[j], 0, up.length);
+          }
+          continue;
+        }
+        from = m.index;
+        open = { label: m[2].trim().toLowerCase(), quote: openQuote(s.slice(0, from)), key: key !== null && (k || key < ind) ? key : null, col: from };
+      }
+      const lim = open.quote ? closeQuote(s, at, open.quote) : s.length;
+      let end = null;
+      for (let m = nextMark(s, at); m && !end; m = nextMark(s, m.index + m[0].length)) {
+        if (m[1].toUpperCase() === 'END' && m[2].trim().toLowerCase() === open.label) end = m;
+      }
+      if (end && end.index < lim) {
+        at = end.index + end[0].length;
+        at += /^(?:\\[nrt]|[ \t])*/.exec(s.slice(at))[0].length;
+        put(row, from, at);
+      } else {
+        put(row, from, lim);
+        if (lim === s.length) break; // the block goes on in the next row
+        at = lim + 1;
+      }
+      open = null;
+    }
+    if (loose && !done.has(row) && isLongBase64(s.trim()) && !(key !== null && key < ind)) loose(row.i);
+  });
+}
+// maskPem replaces the certificate text in a text with "<certificate text
+// hidden: ...>" and returns {text, hidden, what}: whether anything was replaced
+// and what to call it. kind is 'yaml' for a document, 'diff' for a unified diff
+// of documents, 'subject' for a commit subject, else the text is a plain message.
+//
+// In a diff the old and the new side of each hunk are scanned apart, a line is
+// hidden when either side hides it, and each run of removed, added or unchanged
+// lines gets a line of its own, so a change of the certificate alone still
+// shows as one. Long encoded text in the file of another kind of object is not
+// called a certificate.
+function maskPem(doc, kind) {
+  const lines = String(doc == null ? '' : doc).split('\n');
+  const spans = lines.map(() => []); // [from, to] in each line
+  const loose = new Set();
+  const cols = lines.map(() => 0); // the width of the diff markers
+  if (kind !== 'diff') {
+    const rows = lines.map((s, i) => ({ i, s }));
+    const hide = (i, a, b) => spans[i].push([a, b]);
+    if (kind === 'yaml') certValueScan(rows, hide);
+    pemScan(rows, kind === 'yaml', hide);
+    // A commit subject: also long encoded text that is not a hash.
+    if (kind === 'subject') {
+      rows.forEach(({ i, s }) => {
+        for (const m of s.matchAll(/[A-Za-z0-9+/=]{40,}/g)) {
+          // Only with a character no object name holds, and not a hash.
+          if (/[A-Z+/=]/.test(m[0]) && !/^[0-9a-f]+$/i.test(m[0])) hide(i, m.index, m.index + m[0].length);
+        }
+      });
+    }
+  } else {
+    let sides = null, width = 1, strict = true;
+    const flush = () => {
+      if (sides) sides.forEach((rows) => {
+        const hide = (i, a, b) => spans[i].push([a + width, b + width]);
+        certValueScan(rows, hide);
+        pemScan(rows, true, hide, (i) => loose.add(i));
+        if (strict) strictScan(rows, hide);
+      });
+      sides = null;
+    };
+    lines.forEach((l, i) => {
+      const at = /^(@@+) .*? \1/.exec(l);
+      if (at) {
+        flush();
+        width = at[1].length - 1; // one marker column per parent
+        sides = Array.from({ length: width + 1 }, () => []);
+        // git repeats a line of the file behind the hunk header, cut off. Only a
+        // key is sure not to be the inside of a value.
+        const off = at[0].length;
+        const row = [{ i, s: l.slice(off) }];
+        const hide = (x, a, b) => spans[x].push([a + off, b + off]);
+        if (!YAML_KEY_RE.test(row[0].s)) { if (row[0].s.trim()) hide(i, row[0].s.search(/\S/), row[0].s.length); }
+        certValueScan(row, hide);
+        pemScan(row, false, hide);
+        if (strict) strictScan(row, hide);
+      } else if (sides && /^[ +-]|^$/.test(l)) {
+        const m = l.slice(0, width);
+        cols[i] = m.length;
+        sides.forEach((rows, p) => { if (p < width ? m[p] !== '+' : m.indexOf('-') === -1) rows.push({ i, s: l.slice(width) }); });
+      } else if (l[0] !== '\\') {
+        flush();
+        if (l.startsWith('diff ')) strict = !NO_CERT_DIFF_RE.test(l);
+      }
+    });
+    flush();
+  }
+  // 'cert' or 'loose' for a line hidden as a whole, else ''.
+  const whole = lines.map((l, i) => {
+    const s = l.slice(cols[i]);
+    if (!spans[i].length) return loose.has(i) ? 'loose' : '';
+    const ind = s.search(/\S/), end = s.trimEnd().length;
+    return ind === -1 || spans[i].some(([a, b]) => a <= cols[i] + ind && b >= cols[i] + end) ? 'cert' : '';
+  });
+  let cert = false;
+  const out = [];
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i], m = l.slice(0, cols[i]);
+    if (whole[i]) {
+      let j = i;
+      while (j + 1 < lines.length && whole[j + 1] === whole[i] && lines[j + 1].slice(0, cols[j + 1]) === m) j++;
+      const run = lines.slice(i, j + 1).map((x) => x.slice(m.length).trim());
+      const text = run.join('\n');
+      if (!text.trim()) { out.push(l); continue; } // a blank line on its own says nothing
+      const indent = /^\s*/.exec(l.slice(m.length))[0];
+      if (whole[i] === 'cert') cert = true;
+      out.push(m + indent + (whole[i] === 'cert' ? `<certificate text hidden: ${pemSummary(text, 'part of a block')}>`
+        : `<long encoded text hidden: ${plural(run.length, 'line', 'lines')}, ${byteSize(text)}>`));
+      i = j;
+      continue;
+    }
+    // Part of the line. Spans that touch (two blocks in a row) or overlap (the
+    // two sides of a diff) are one.
+    const parts = [];
+    spans[i].sort((a, b) => a[0] - b[0]).forEach(([a, b]) => {
+      const last = parts[parts.length - 1];
+      if (last && a <= last[1]) last[1] = Math.max(last[1], b); else parts.push([a, b]);
+    });
+    let text = '', pos = 0;
+    parts.forEach(([a, b]) => {
+      cert = true;
+      text += l.slice(pos, a) + `<certificate text hidden: ${pemSummary(l.slice(a, b), 'part of a block')}>`;
+      pos = b;
+    });
+    out.push(text + l.slice(pos));
+  }
+  return { text: out.join('\n'), hidden: cert || loose.size > 0, what: cert ? 'certificate text' : 'encoded text' };
+}
+// The Show button of a masked document, '' when nothing in it is masked.
+function pemDocToggleHtml(masked) {
+  return masked.hidden ? `<button class="btn ghost sm pem-doc-toggle" type="button" aria-pressed="false">Show ${esc(masked.what)}</button>` : '';
+}
+// wirePemDoc makes that button switch el between the masked and the full
+// document; render turns a text into el's markup.
+function wirePemDoc(root, el, full, masked, render) {
+  const btn = root.querySelector('.pem-doc-toggle');
+  if (!btn) return;
+  btn.addEventListener('click', () => {
+    const show = btn.getAttribute('aria-pressed') !== 'true';
+    btn.setAttribute('aria-pressed', String(show));
+    btn.textContent = `${show ? 'Hide' : 'Show'} ${masked.what}`;
+    el.innerHTML = render(show ? full : masked.text);
+  });
+}
+// wirePemField fills a certificate textarea from the stored text and masks it.
+// The text is held here, not in the page, until Show puts it in the textarea;
+// Replace opens an empty textarea for a paste, and Keep stored text undoes
+// that. A field with nothing stored, or holding only a ${FILE:...} or
+// ${ENV:...} placeholder, stays an ordinary textarea.
+//
+// text() is what the textarea holds or would hold, masked or not, so a save
+// reads the same value in both states; caBundleValue then turns an unedited
+// one back into the stored bytes.
+function wirePemField(ta, stored, opts) {
+  stored = stored || '';
+  // As a textarea returns it: CRLF and CR read back as LF.
+  const loaded = stored.replace(/\r\n?/g, '\n');
+  if (!stored.trim() || SECRET_REF_RE.test(stored.trim())) {
+    ta.value = stored;
+    return { text: () => ta.value };
+  }
+  let held = loaded; // the masked text; null while the textarea holds it
+  const bar = document.createElement('div');
+  bar.className = 'pem-bar';
+  bar.innerHTML = `<span class="pem-sum" role="status"></span>
+    <button class="btn ghost sm pem-toggle" type="button" aria-controls="${esc(ta.id)}"></button>
+    <button class="btn ghost sm pem-replace" type="button"></button>`;
+  ta.parentNode.insertBefore(bar, ta);
+  ta._pemBar = bar;
+  const sum = bar.querySelector('.pem-sum');
+  const toggle = bar.querySelector('.pem-toggle');
+  const replace = bar.querySelector('.pem-replace');
+  function paint() {
+    const masked = held !== null;
+    const now = masked ? held : ta.value;
+    ta.hidden = masked;
+    sum.textContent = masked
+      ? `Certificate text hidden: ${pemSummary(held, 'no PEM block')}${held === loaded ? '' : ' (edited, not saved yet)'}`
+      : (now === loaded ? 'Stored certificate text.'
+        : (now.trim() ? 'Edited, not saved yet.' : `Paste the new text.${opts.required ? '' : ' Saving with the field empty removes the stored text.'}`));
+    toggle.textContent = masked ? 'Show' : 'Hide';
+    toggle.setAttribute('aria-label', `${masked ? 'Show' : 'Hide'} ${opts.label}`);
+    toggle.setAttribute('aria-expanded', String(!masked));
+    toggle.hidden = !masked && !now.trim();
+    replace.textContent = masked ? 'Replace' : 'Keep stored text';
+    replace.setAttribute('aria-label', masked ? `Replace ${opts.label}` : `Keep stored text of ${opts.label}`);
+    replace.hidden = !masked && now === loaded;
+  }
+  toggle.addEventListener('click', () => {
+    if (held !== null) { ta.value = held; held = null; } else { held = ta.value; ta.value = ''; }
+    paint();
+  });
+  replace.addEventListener('click', () => {
+    const open = held !== null;
+    ta.value = '';
+    held = open ? null : loaded;
+    paint();
+    if (open) ta.focus(); else toggle.focus();
+    // An edit like typing: it marks the page dirty and updates what follows it.
+    ta.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  ta.addEventListener('input', paint);
+  ta.value = '';
+  paint();
+  return { text: () => (held !== null ? held : ta.value) };
 }
 
 // ---------- certificate health ----------
@@ -3878,6 +4416,7 @@ async function viewIntegrations(c, tab) {
         <div>
           <div class="toggle-line"><div class="tl-text"><div class="nm">Pi-hole (LAN)</div><div class="ds">Local CNAMEs on the LAN resolver</div></div>${switchHtml('set-ph-on', !!ds.pihole.enabled, 'Pi-hole DNS sync', 'settings.dnsSync.pihole.enabled')}</div>
           <div class="field-group" style="margin-top:8px"><label>Pi-hole URL</label><input class="field mono" id="set-ph-url" data-hint="settings.dnsSync.pihole.url" data-path="dnsSync.pihole.url" value="${esc(ds.pihole.url || '')}" placeholder="http://pihole.lan" /></div>
+          <div class="field-group"><label>Pinned certificate SHA-256</label><textarea class="field mono" id="set-ph-pins" data-hint="settings.dnsSync.pihole.tls.pinnedCertSHA256" data-path="dnsSync.pihole.tls.pinnedCertSHA256" rows="2" style="min-height:0" spellcheck="false" placeholder="${PINS_PLACEHOLDER}">${esc(upstreamPins(ds.pihole).join('\n'))}</textarea><div class="hint" id="set-ph-pins-hint"></div></div>
           <div class="field-group"><label>App password</label><input class="field mono" id="set-ph-pw" data-hint="settings.dnsSync.pihole.appPassword" data-path="dnsSync.pihole.appPassword" value="${esc(ds.pihole.appPassword || '')}" placeholder="\${ENV:PIHOLE_APP_PASSWORD}" /></div>
           <div class="field-group"><label>Apex target</label><input class="field mono" id="set-ph-apex" data-hint="settings.dnsSync.pihole.apexTarget" data-path="dnsSync.pihole.apexTarget" value="${esc(ds.pihole.apexTarget || '')}" placeholder="edge.example.com" /><div class="hint">Where managed CNAMEs point.</div></div>
         </div>
@@ -3949,6 +4488,7 @@ async function viewIntegrations(c, tab) {
             <div class="toggle-line"><div class="tl-text"><div class="nm">Force SSL</div><div class="ds">Redirect HTTP to HTTPS on derived hosts</div></div>${switchHtml('set-id-forcessl', !!idt.tls.forceSSL, 'Force SSL', 'settings.ingressDiscovery.template.tls.forceSSL')}</div>
             <div class="toggle-line"><div class="tl-text"><div class="nm">Discourage indexing</div><div class="ds">Send X-Robots-Tag on derived hosts</div></div>${switchHtml('set-id-robots', !!idt.robotsNoIndex, 'Discourage indexing', 'settings.ingressDiscovery.template.robotsNoIndex')}</div>
             <div class="field-group" style="margin-top:10px"><label>Fleet path block list</label>${pathBlockSwitchHtml('id="set-id-pathblock" data-path="ingressDiscovery.template.pathBlock"', idt.pathBlock, 'settings.ingressDiscovery.template.pathBlock')}<div class="hint">Stamped onto every derived host.</div></div>
+            <div class="field-group" style="margin-top:10px"><label>Paths hidden in the access log</label><div class="chip-input" id="set-id-redact" data-path="ingressDiscovery.template.accessLog.redactPaths" data-hint="settings.ingressDiscovery.template.accessLog.redactPaths"></div><div class="hint">Stamped onto every derived host. What follows a listed prefix is recorded as <span class="mono">&lt;redacted&gt;</span>.</div></div>
             <div class="field-group" id="set-id-tp" style="margin-top:10px"><label>Trusted proxies</label>${tpTemplateHtml(idt.trustedProxies, 'settings.ingressDiscovery.template.trustedProxies')}</div>
           </div>
           <div>
@@ -4041,6 +4581,7 @@ async function viewIntegrations(c, tab) {
               <div class="toggle-line"><div class="tl-text"><div class="nm">Force SSL</div><div class="ds">Redirect HTTP to HTTPS on derived hosts</div></div>${switchHtml('set-dkr-forcessl', !!ddt.tls.forceSSL, 'Force SSL', 'settings.dockerDiscovery.template.tls.forceSSL')}</div>
               <div class="toggle-line"><div class="tl-text"><div class="nm">Discourage indexing</div><div class="ds">Send X-Robots-Tag on derived hosts</div></div>${switchHtml('set-dkr-robots', !!ddt.robotsNoIndex, 'Discourage indexing', 'settings.dockerDiscovery.template.robotsNoIndex')}</div>
               <div class="field-group" style="margin-top:10px"><label>Fleet path block list</label>${pathBlockSwitchHtml('id="set-dkr-pathblock" data-path="dockerDiscovery.template.pathBlock"', ddt.pathBlock, 'settings.dockerDiscovery.template.pathBlock')}<div class="hint">Stamped onto every derived host.</div></div>
+              <div class="field-group" style="margin-top:10px"><label>Paths hidden in the access log</label><div class="chip-input" id="set-dkr-redact" data-path="dockerDiscovery.template.accessLog.redactPaths" data-hint="settings.dockerDiscovery.template.accessLog.redactPaths"></div><div class="hint">Stamped onto every derived host. What follows a listed prefix is recorded as <span class="mono">&lt;redacted&gt;</span>.</div></div>
               <div class="field-group" id="set-dkr-tp" style="margin-top:10px"><label>Trusted proxies</label>${tpTemplateHtml(ddt.trustedProxies, 'settings.dockerDiscovery.template.trustedProxies')}</div>
               <div class="field-group" style="margin-top:10px">
                 <label>Upstream timeouts (seconds)</label>
@@ -4117,6 +4658,16 @@ async function viewIntegrations(c, tab) {
   wirePageTabKeys();
 
   // ----- DNS sync -----
+  // A pin needs an https URL, so the field is greyed out (and not sent) for an
+  // http one, like an upstream's.
+  function syncPiholePins() {
+    const url = $('#set-ph-url').value.trim();
+    const ok = !/^http:\/\//i.test(url);
+    $('#set-ph-pins').disabled = !ok;
+    $('#set-ph-pins-hint').textContent = ok ? PINS_HINT : 'Not used with an http:// URL: pins are not sent. Set the https:// one.';
+  }
+  $('#set-ph-url').addEventListener('input', syncPiholePins);
+  syncPiholePins();
   async function renderDNSStatus() {
     const el = $('#set-dns-status');
     if (!el) return;
@@ -4190,6 +4741,7 @@ async function viewIntegrations(c, tab) {
   const idAlCtl = makeChipInput($('#set-id-al'), arr(idt.accessLists), 'add access list...');
   wireAlMode($('#set-id-alm').parentNode);
   const idTagCtl = makeChipInput($('#set-id-tags'), arr(idt.tags), 'add tag...');
+  const idRedactCtl = makeChipInput($('#set-id-redact'), arr((idt.accessLog || {}).redactPaths), 'add path prefix...');
   const idTpCtl = wireTpTemplate($('#set-id-tp'), idt.trustedProxies, 'Ingress discovery template');
   const idTemplateSuffixCtl = makeChipInput($('#set-id-suffixes-override'), arr(idt.allowedDomainSuffixes), 'add suffix...');
 
@@ -4266,6 +4818,7 @@ async function viewIntegrations(c, tab) {
           <div class="field-group"><label>Allowed domain suffixes override (optional)</label><div class="chip-input pf-suffixes" data-hint="settings.ingressDiscovery.template.allowedDomainSuffixes"></div><div class="hint">Narrows the global list for hosts using this profile. Must be a subset.</div></div>
           <div class="toggle-line"><div class="tl-text"><div class="nm">Discourage indexing</div></div>${switchHtml('pf-robots-' + i, !!p.robotsNoIndex, 'Discourage indexing', 'settings.ingressDiscovery.template.robotsNoIndex')}</div>
           <div class="field-group" style="margin-top:10px"><label>Fleet path block list</label>${pathBlockSwitchHtml('aria-label="Fleet path block list"', p.pathBlock, 'settings.ingressDiscovery.template.pathBlock', 'pf-pathblock')}</div>
+          <div class="field-group" style="margin-top:10px"><label>Paths hidden in the access log</label><div class="chip-input pf-redact" data-hint="settings.ingressDiscovery.template.accessLog.redactPaths"></div><div class="hint">What follows a listed prefix is recorded as <span class="mono">&lt;redacted&gt;</span>.</div></div>
           <div class="field-group pf-tp" style="margin-top:10px"><label>Trusted proxies</label>${tpTemplateHtml(p.trustedProxies, 'settings.ingressDiscovery.template.trustedProxies')}</div>
           <div class="toggle-line"><div class="tl-text"><div class="nm">Default LAN direct</div></div>${switchHtml('pf-dns-lan-' + i, !!dns.lanDirect, 'Default LAN direct', 'settings.ingressDiscovery.template.defaultDNS.lanDirect')}</div>
           <div class="toggle-line"><div class="tl-text"><div class="nm">Default public CNAME</div></div>${switchHtml('pf-dns-pub-' + i, !!dns.publicCname, 'Default public CNAME', 'settings.ingressDiscovery.template.defaultDNS.publicCname')}</div>
@@ -4284,6 +4837,7 @@ async function viewIntegrations(c, tab) {
     // Read from the loaded profile, so a row nobody opens sends back exactly
     // what it was loaded with; a new row starts unset.
     div._tp = wireTpTemplate(div.querySelector('.pf-tp'), p.trustedProxies, 'Ingress discovery profile');
+    div._redact = makeChipInput(div.querySelector('.pf-redact'), arr((p.accessLog || {}).redactPaths), 'add path prefix...');
     div._suffixes = makeChipInput(div.querySelector('.pf-suffixes'), arr(p.allowedDomainSuffixes), 'add suffix...');
   }
   Object.keys(idProfiles).sort().forEach((n) => profileRow(n, idProfiles[n]));
@@ -4388,6 +4942,7 @@ async function viewIntegrations(c, tab) {
   const dkrAlCtl = makeChipInput($('#set-dkr-al'), arr(ddt.accessLists), 'add access list...');
   wireAlMode($('#set-dkr-alm').parentNode);
   const dkrTagCtl = makeChipInput($('#set-dkr-tags'), arr(ddt.tags), 'add tag...');
+  const dkrRedactCtl = makeChipInput($('#set-dkr-redact'), arr((ddt.accessLog || {}).redactPaths), 'add path prefix...');
   const dkrTpCtl = wireTpTemplate($('#set-dkr-tp'), ddt.trustedProxies, 'Docker discovery template');
   const dkrTemplateSuffixCtl = makeChipInput($('#set-dkr-suffixes-override'), arr(ddt.allowedDomainSuffixes), 'add suffix...');
 
@@ -4415,6 +4970,7 @@ async function viewIntegrations(c, tab) {
           <div class="toggle-line"><div class="tl-text"><div class="nm">Force SSL</div></div>${switchHtml('dpf-forcessl-' + i, !!tls.forceSSL, 'Force SSL', 'settings.dockerDiscovery.template.tls.forceSSL')}</div>
           <div class="toggle-line"><div class="tl-text"><div class="nm">Discourage indexing</div></div>${switchHtml('dpf-robots-' + i, !!p.robotsNoIndex, 'Discourage indexing', 'settings.dockerDiscovery.template.robotsNoIndex')}</div>
           <div class="field-group" style="margin-top:10px"><label>Fleet path block list</label>${pathBlockSwitchHtml('aria-label="Fleet path block list"', p.pathBlock, 'settings.dockerDiscovery.template.pathBlock', 'dpf-pathblock')}</div>
+          <div class="field-group" style="margin-top:10px"><label>Paths hidden in the access log</label><div class="chip-input dpf-redact" data-hint="settings.dockerDiscovery.template.accessLog.redactPaths"></div><div class="hint">What follows a listed prefix is recorded as <span class="mono">&lt;redacted&gt;</span>.</div></div>
           <div class="field-group dpf-tp" style="margin-top:10px"><label>Trusted proxies</label>${tpTemplateHtml(p.trustedProxies, 'settings.dockerDiscovery.template.trustedProxies')}</div>
           <div class="field-group" style="margin-top:10px">
             <label>Upstream timeouts (seconds)</label>
@@ -4442,6 +4998,7 @@ async function viewIntegrations(c, tab) {
     wireAlMode(div);
     div._tags = makeChipInput(div.querySelector('.dpf-tags'), arr(p.tags), 'add tag...');
     div._tp = wireTpTemplate(div.querySelector('.dpf-tp'), p.trustedProxies, 'Docker discovery profile');
+    div._redact = makeChipInput(div.querySelector('.dpf-redact'), arr((p.accessLog || {}).redactPaths), 'add path prefix...');
     div._suffixes = makeChipInput(div.querySelector('.dpf-suffixes'), arr(p.allowedDomainSuffixes), 'add suffix...');
   }
   Object.keys(ddProfiles).sort().forEach((n) => dockerProfileRow(n, ddProfiles[n]));
@@ -4760,7 +5317,12 @@ async function viewIntegrations(c, tab) {
     if (!isNaN(ntfDays) && ntfDays > 0 && ntfDays !== 14) notifications.expiringThresholdDays = ntfDays;
     if (Object.keys(notifications).length) body.notifications = notifications; else delete body.notifications;
 
-    const dnsSync = { pihole: {}, cloudflare: {} };
+    // Laid over the loaded block, so a key without a control here survives.
+    const dnsStored = s.dnsSync || {};
+    const dnsSync = Object.assign({}, dnsStored, {
+      pihole: Object.assign({}, dnsStored.pihole), cloudflare: Object.assign({}, dnsStored.cloudflare),
+    });
+    delete dnsSync.pihole.enabled; delete dnsSync.cloudflare.enabled; delete dnsSync.cloudflare.proxied;
     const phPw = $('#set-ph-pw').value.trim();
     if (phPw === '***') {
       // A literal secret is redacted on read; saving it back would commit "***".
@@ -4769,6 +5331,9 @@ async function viewIntegrations(c, tab) {
     }
     if (isOn('set-ph-on')) dnsSync.pihole.enabled = true;
     dnsSync.pihole.url = $('#set-ph-url').value.trim();
+    const phPins = $('#set-ph-pins').disabled ? [] : pinList($('#set-ph-pins').value);
+    const phTLS = optionalBlock((dnsStored.pihole || {}).tls, 'pinnedCertSHA256', phPins.length ? phPins : undefined);
+    if (phTLS) dnsSync.pihole.tls = phTLS; else delete dnsSync.pihole.tls;
     dnsSync.pihole.appPassword = phPw;
     dnsSync.pihole.apexTarget = $('#set-ph-apex').value.trim();
     if (isOn('set-cf-on')) dnsSync.cloudflare.enabled = true;
@@ -4776,6 +5341,17 @@ async function viewIntegrations(c, tab) {
     dnsSync.cloudflare.zoneName = $('#set-cf-zone').value.trim();
     dnsSync.cloudflare.apexTarget = $('#set-cf-apex').value.trim();
     if (isOn('set-cf-proxied')) dnsSync.cloudflare.proxied = true;
+    // Checked while the backend is on, as the server does.
+    const phWas = (dnsStored.pihole || {}).enabled ? [dnsStored.pihole.apexTarget] : [];
+    const cfWas = (dnsStored.cloudflare || {}).enabled ? [dnsStored.cloudflare.zoneName, dnsStored.cloudflare.apexTarget] : [];
+    for (const [on, sel, label, held] of [
+      [isOn('set-ph-on'), '#set-ph-apex', 'Pi-hole apex target', phWas],
+      [isOn('set-cf-on'), '#set-cf-zone', 'Cloudflare zone name', cfWas],
+      [isOn('set-cf-on'), '#set-cf-apex', 'Cloudflare apex target', cfWas],
+    ]) {
+      const bad = on && addressProblem('name', $(sel).value.trim(), held);
+      if (bad) { showInvalid('Invalid hostname', `${label}: ${bad}`, $(sel)); return; }
+    }
     body.dnsSync = dnsSync;
 
     // trustedProxies keeps its three states on all four discovery blocks:
@@ -4783,7 +5359,13 @@ async function viewIntegrations(c, tab) {
     // and an explicit [] (trust nobody) is sent as [].
     const idTp = idTpCtl.get();
     if (idTp === null) return;
+    const idAccessLog = accessLogValue(idRedactCtl, $('#set-id-redact'), idt.accessLog);
+    if (idAccessLog === null) return;
     const idUp = upstreamPayload($('#set-id-up-scheme'), $('#set-id-up-host'), $('#set-id-up-port'));
+    // Hosts the stored block holds; the server checks them while it is on.
+    const idHeld = idc.enabled ? [idt.upstream.host].concat(Object.values(idc.profiles || {}).map((p) => (p.upstream || {}).host)) : [];
+    const idHostBad = isOn('set-id-on') && !$('#set-id-up-group').value.trim() && addressProblem('host', $('#set-id-up-host').value.trim(), idHeld);
+    if (idHostBad) { showInvalid('Invalid upstream host', `Ingress discovery template: ${idHostBad}`, $('#set-id-up-host')); return; }
 
     // annotationPrefix and annotationPrefixMigrate belong to Settings ->
     // Advanced, so they are carried forward from the loaded block rather than
@@ -4839,6 +5421,7 @@ async function viewIntegrations(c, tab) {
         // reconcile pushes that onto every derived host.
         stripResponseHeaders: arr(idt.stripResponseHeaders).length ? idt.stripResponseHeaders : undefined,
         pathBlock: pathBlockSwitchValue($('#set-id-pathblock'), idt.pathBlock),
+        accessLog: idAccessLog,
         trustedProxies: idTp,
         securityHeaders: Object.keys(idt.securityHeaders || {}).length ? idt.securityHeaders : undefined,
         locations: arr(idt.locations).length ? idt.locations : undefined,
@@ -4858,9 +5441,9 @@ async function viewIntegrations(c, tab) {
     // the profile. Here it becomes a normal key the server rejects by name.
     const profiles = Object.create(null);
     let pfDup = '';
-    let pfTpBad = false;
+    let pfBad = false; // a field of a row was refused and flagged
     $$('#set-id-profiles .id-profile').forEach((row) => {
-      if (pfTpBad) return;
+      if (pfBad) return;
       const pname = row.querySelector('.pf-name').value.trim();
       if (!pname) return; // an untouched blank row is not a profile
       if (pname in profiles) pfDup = pname;
@@ -4868,8 +5451,12 @@ async function viewIntegrations(c, tab) {
       // Read off the row's own control, which was loaded from row._orig, so a
       // renamed row keeps its value and a new row (loaded from {}) is unset.
       const tp = row._tp.get();
-      if (tp === null) { pfTpBad = true; return; }
+      if (tp === null) { pfBad = true; return; }
+      const pfLog = accessLogValue(row._redact, row.querySelector('.pf-redact'), (row._orig || {}).accessLog);
+      if (pfLog === null) { pfBad = true; return; }
       const group = row.querySelector('.pf-up-group').value.trim();
+      const hostBad = isOn('set-id-on') && !group && addressProblem('host', row.querySelector('.pf-up-host').value.trim(), idHeld);
+      if (hostBad) { showInvalid('Invalid upstream host', `Profile ${pname}: ${hostBad}`, row.querySelector('.pf-up-host')); pfBad = true; return; }
       const pfUp = upstreamPayload(row.querySelector('.pf-up-scheme'), row.querySelector('.pf-up-host'), row.querySelector('.pf-up-port'));
       // Laid over the row's loaded profile like the template, and the upstream
       // over its loaded upstream: path and hostHeader have no control here. A
@@ -4896,6 +5483,7 @@ async function viewIntegrations(c, tab) {
         // Carried forward from the loaded profile, like the template's above.
         stripResponseHeaders: arr((row._orig || {}).stripResponseHeaders).length ? (row._orig || {}).stripResponseHeaders : undefined,
         pathBlock: pathBlockSwitchValue(row.querySelector('.pf-pathblock'), (row._orig || {}).pathBlock),
+        accessLog: pfLog,
         trustedProxies: tp,
         securityHeaders: Object.keys((row._orig || {}).securityHeaders || {}).length ? (row._orig || {}).securityHeaders : undefined,
         locations: arr((row._orig || {}).locations).length ? (row._orig || {}).locations : undefined,
@@ -4908,7 +5496,7 @@ async function viewIntegrations(c, tab) {
       }
       profiles[pname] = prof;
     });
-    if (pfTpBad) return;
+    if (pfBad) return;
     if (pfDup) {
       showInvalid('Duplicate profile', `Two discovery profiles are both called "${pfDup}". Profile names must be unique - an Ingress selects one by name.`);
       return;
@@ -4958,8 +5546,12 @@ async function viewIntegrations(c, tab) {
     if ($('#set-dkr-pubhost').value.trim() && !isOn('set-dkr-pubports')) { showInvalid('Docker discovery', 'Published host applies only with Use published ports on. Turn it on, or clear Published host.', $('#set-dkr-pubhost')); return; }
     if ($('#set-dkr-network').value.trim() && isOn('set-dkr-pubports')) { showInvalid('Docker discovery', 'Network and Use published ports cannot both be set. Clear Network, or turn Use published ports off.', $('#set-dkr-network')); return; }
     if (dkrOn && !$('#set-dkr-cert').value.trim()) { showInvalid('Docker discovery', 'Set the template Certificate. It is required while Docker discovery is on.', $('#set-dkr-cert')); return; }
+    const dkrPubBad = dkrOn && addressProblem('host', $('#set-dkr-pubhost').value.trim(), dd.enabled ? [dd.publishedHost] : []);
+    if (dkrPubBad) { showInvalid('Docker discovery', `Published host: ${dkrPubBad}`, $('#set-dkr-pubhost')); return; }
     const dkrTp = dkrTpCtl.get();
     if (dkrTp === null) return;
+    const dkrAccessLog = accessLogValue(dkrRedactCtl, $('#set-dkr-redact'), ddt.accessLog);
+    if (dkrAccessLog === null) return;
     const dockerDiscovery = {
       socket: dkrSocket || undefined,
       host: dkrHost || undefined,
@@ -4986,6 +5578,7 @@ async function viewIntegrations(c, tab) {
         tags: dkrTagCtl.get(),
         stripResponseHeaders: arr(ddt.stripResponseHeaders).length ? ddt.stripResponseHeaders : undefined,
         pathBlock: pathBlockSwitchValue($('#set-dkr-pathblock'), ddt.pathBlock),
+        accessLog: dkrAccessLog,
         trustedProxies: dkrTp,
         securityHeaders: Object.keys(ddt.securityHeaders || {}).length ? ddt.securityHeaders : undefined,
         locations: arr(ddt.locations).length ? ddt.locations : undefined,
@@ -5003,15 +5596,17 @@ async function viewIntegrations(c, tab) {
     }
     const dkrProfiles = Object.create(null);
     let dpfDup = '';
-    let dpfTpBad = false;
+    let dpfBad = false; // a field of a row was refused and flagged
     $$('#set-dkr-profiles .dkr-profile').forEach((row) => {
-      if (dpfTpBad) return;
+      if (dpfBad) return;
       const pname = row.querySelector('.dpf-name').value.trim();
       if (!pname) return;
       if (pname in dkrProfiles) dpfDup = pname;
       const uid = row.dataset.uid;
       const tp = row._tp.get();
-      if (tp === null) { dpfTpBad = true; return; }
+      if (tp === null) { dpfBad = true; return; }
+      const dpfLog = accessLogValue(row._redact, row.querySelector('.dpf-redact'), (row._orig || {}).accessLog);
+      if (dpfLog === null) { dpfBad = true; return; }
       // Laid over the row's loaded profile: upstream and upstreamGroupRef have
       // no control here and are kept as loaded.
       const prof = Object.assign({}, row._orig, {
@@ -5028,6 +5623,7 @@ async function viewIntegrations(c, tab) {
         tags: row._tags.get(),
         stripResponseHeaders: arr((row._orig || {}).stripResponseHeaders).length ? (row._orig || {}).stripResponseHeaders : undefined,
         pathBlock: pathBlockSwitchValue(row.querySelector('.dpf-pathblock'), (row._orig || {}).pathBlock),
+        accessLog: dpfLog,
         trustedProxies: tp,
         securityHeaders: Object.keys((row._orig || {}).securityHeaders || {}).length ? (row._orig || {}).securityHeaders : undefined,
         locations: arr((row._orig || {}).locations).length ? (row._orig || {}).locations : undefined,
@@ -5040,7 +5636,7 @@ async function viewIntegrations(c, tab) {
       }
       dkrProfiles[pname] = prof;
     });
-    if (dpfTpBad) return;
+    if (dpfBad) return;
     if (dpfDup) {
       showInvalid('Duplicate profile', `Two Docker discovery profiles are both called "${dpfDup}". Profile names must be unique.`);
       return;
@@ -6056,6 +6652,8 @@ async function hostEditor(c, name) {
   const pbSwitchSummary = (v) => (v === 'off' ? 'off - the fleet list does not apply here'
     : (fleetPathBlock ? 'fleet list applies' : 'inherit (no fleet list set in Settings)'));
 
+  const redactStored = arr((h.accessLog || {}).redactPaths);
+
   const dnsParts = [];
   if (h.dns && h.dns.lanDirect) dnsParts.push('LAN direct');
   if (h.dns && h.dns.publicCname) dnsParts.push('public CNAME');
@@ -6268,6 +6866,12 @@ ${panel('access', `        <div class="card form-section">
           <div class="field-group"><label>Fleet path block list</label>${pathBlockSwitchHtml('id="f-pathblock" data-path="pathBlock"', h.pathBlock, 'proxyHost.pathBlock')}</div>
           <div class="hint">The list is set under <a href="#/settings/general">Settings &gt; General</a>. A path-block middleware attached above applies either way.</div>
         `)}
+
+        ${foldHtml('f-redact-card', 'Access log redaction', redactSummary(redactStored), redactStored.length > 0, `
+          <div class="field-group"><label>Paths hidden in the access log</label><div class="chip-input" id="f-redact" data-hint="proxyHost.accessLog.redactPaths" data-path="accessLog.redactPaths"></div>
+            <div class="hint">For an application that carries a secret in the path: with <span class="mono">/api/webhook/</span> listed, a request for <span class="mono">/api/webhook/s3cret</span> is recorded as <span class="mono">/api/webhook/&lt;redacted&gt;</span>. Requests already recorded are not changed.</div>
+          </div>
+        `)}
 `)}
 ${panel('headers', `        ${foldHtml('f-sech-card', 'Response security headers', secHdrSummary, secHdrCount > 0, `
           <div id="f-secheaders" data-hint="proxyHost.securityHeaders" data-path="securityHeaders"></div>
@@ -6365,6 +6969,7 @@ ${panel('advanced', `        ${foldHtml('f-errp-card', 'Error pages', epSummary,
   const secHdrCtl = makeSecurityHeaderRows($('#f-secheaders'), h.securityHeaders);
   $('#f-secheaders-add').addEventListener('click', () => secHdrCtl.addRow('', ''));
   const stripCtl = makeChipInput($('#f-striphdrs'), arr(h.stripResponseHeaders), 'add header...');
+  const redactCtl = makeChipInput($('#f-redact'), redactStored, 'add path prefix...');
 
   // Trusted proxies (host override), three-state. The wildcard warning is
   // permanent while the chip is present - it does not block the save.
@@ -6453,6 +7058,7 @@ ${panel('advanced', `        ${foldHtml('f-errp-card', 'Error pages', epSummary,
     'f-sech-card': () => { const n = $$('#f-secheaders > .loc-row').length; return n ? `${n} set` : 'fleet defaults'; },
     'f-strip-card': () => { const n = stripCtl.get().length; return n ? `${plural(n, 'header', 'headers')}` : 'none'; },
     'f-pathblock-card': () => pbSwitchSummary($('#f-pathblock').value),
+    'f-redact-card': () => redactSummary(redactCtl.get()),
     'f-adv-card': () => {
       const mode = tpChoice();
       if (mode === 'custom') { const l = trustedCtl.get(); return l.length ? `trusted proxies: ${l.join(', ')}` : 'trusted proxies: custom list (empty)'; }
@@ -6692,6 +7298,9 @@ ${panel('advanced', `        ${foldHtml('f-errp-card', 'Error pages', epSummary,
   const almEl = $('#f-alm');
   if (almEl) { wireAlMode(almEl.parentNode); almEl.addEventListener('switchchange', refreshFlow); }
 
+  // The upstream hosts this host is stored with (none for a new one or a clone).
+  const heldHosts = isNew ? [] : [up.host].concat(arr(h.locations).map((l) => (l.upstream || {}).host));
+
   // save
   $('#saveBtn').addEventListener('click', async () => {
     // A previous failure's banner belongs to the previous attempt.
@@ -6716,6 +7325,8 @@ ${panel('advanced', `        ${foldHtml('f-errp-card', 'Error pages', epSummary,
     } else {
       const portVal = parseInt($('#f-upport').value, 10);
       if (!$('#f-uphost').value.trim() || isNaN(portVal)) { showInvalid('Upstream incomplete', 'Set the upstream host and port, or select an upstream group.', $('#f-uphost').value.trim() ? $('#f-upport') : $('#f-uphost')); return; }
+      const hostBad = addressProblem('host', $('#f-uphost').value.trim(), heldHosts);
+      if (hostBad) { showInvalid('Invalid upstream host', hostBad, $('#f-uphost')); return; }
       // MERGED over the stored upstream, never rebuilt from the three inputs:
       // Upstream also carries path, hostHeader and tls, and a rebuild dropped
       // them on every save (silently undoing a git-authored escape hatch). The
@@ -6800,6 +7411,11 @@ ${panel('advanced', `        ${foldHtml('f-errp-card', 'Error pages', epSummary,
     // spelled it out.
     const pathBlock = pathBlockSwitchValue($('#f-pathblock'), h.pathBlock);
     if (pathBlock) obj.pathBlock = pathBlock;
+
+    // accessLog, laid over the stored block. No prefix leaves the key out.
+    const accessLog = accessLogValue(redactCtl, $('#f-redact'), h.accessLog);
+    if (accessLog === null) return;
+    if (accessLog) obj.accessLog = accessLog;
 
     // certificateRef and http2 have no control on this form any more - the L7
     // listener picks the certificate by SNI and negotiates h2 over ALPN, so
@@ -6946,6 +7562,8 @@ ${panel('advanced', `        ${foldHtml('f-errp-card', 'Error pages', epSummary,
           locErr = markRowError(row, 'A per-path upstream needs both a host and a port. Clear both to fall back to the host upstream.');
           continue;
         }
+        const lhBad = addressProblem('host', lh, heldHosts);
+        if (lhBad) { locErr = markRowError(row, 'Upstream host: ' + lhBad); continue; }
         // Merged over the stored upstream for the same reason as the host's:
         // path, hostHeader and tls have to survive a save that does not touch them.
         const lup = Object.assign({}, origUp, { scheme: ls, host: lh, port: lp });
@@ -7030,9 +7648,10 @@ function certChallenge(ct) {
 // acme.profile and acme.caBundle bounds, as model.ACMESpec checks them.
 const ACME_PROFILE_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const ACME_CA_BUNDLE_MAX_BYTES = 65536;
-// The bundle to send: the stored text when the textarea still shows it (a
-// textarea turns CRLF into LF, which would otherwise rewrite an untouched
-// bundle on every save), the typed text otherwise; blank means none.
+// The certificate text to send (acme.caBundle, and a client CA's caPEM and
+// crlPEM): the stored text when the textarea still shows it (a textarea turns
+// CRLF into LF, which would otherwise rewrite an untouched value on every
+// save), the typed text otherwise; blank means none.
 function caBundleValue(typed, stored) {
   if (stored && typed === stored.replace(/\r\n?/g, '\n')) return stored;
   return typed.trim() ? typed.trim() : '';
@@ -7420,7 +8039,8 @@ ${panel('files', `        <div class="card form-section">
 
   // Set as a property, not as markup between the tags: the HTML parser drops a
   // leading newline there, and the save compares against the loaded text.
-  $('#ct-cabundle').value = acme.caBundle || '';
+  // A stored bundle starts masked; bundleCtl.text() reads it in either state.
+  const bundleCtl = wirePemField($('#ct-cabundle'), acme.caBundle, { label: 'CA bundle' });
   const domainsCtl = makeChipInput($('#ct-domains'), arr(ct.domains), 'add domain...');
   const tagsCtl = wireIdentityCard('ct', ct);
   pathsFromHints($('#content'));
@@ -7466,7 +8086,7 @@ ${panel('files', `        <div class="card form-section">
   function bundleWarn() {
     const url = $('#ct-dir').value.trim();
     const ca = url ? caPresetFor(url) : preset;
-    $('#ct-ca-bundle-warn').hidden = ca.id === 'custom' || !$('#ct-cabundle').value.trim();
+    $('#ct-ca-bundle-warn').hidden = ca.id === 'custom' || !bundleCtl.text().trim();
   }
   $('#ct-cabundle').addEventListener('input', bundleWarn);
   $('#ct-dir').addEventListener('input', bundleWarn);
@@ -7511,6 +8131,8 @@ ${panel('files', `        <div class="card form-section">
       // A blank URL is Let's Encrypt, so Custom with no URL would not save
       // what the picker says.
       if (!dir && $('#ct-ca').value === 'custom') { showInvalid('Directory URL required', "Enter the CA's directory URL, or pick Let's Encrypt.", $('#ct-dir')); return; }
+      const emailBad = addressProblem('email', a.email, isNew ? [] : [acme.email]);
+      if (emailBad) { showInvalid('Invalid account email', emailBad, $('#ct-email')); return; }
       const kt = $('#ct-keytype').value; if (kt) a.keyType = kt;
       // Both omitted when blank. The profile rule and the bundle's size cap
       // mirror model.ACMESpec; the PEM itself is parsed by the API.
@@ -7519,7 +8141,7 @@ ${panel('files', `        <div class="card form-section">
         if (!ACME_PROFILE_RE.test(prof)) { showInvalid('Invalid profile', `acme.profile: must be 1 to 64 characters of letters, digits, "_" or "-", got "${prof}".`, $('#ct-profile')); return; }
         a.profile = prof;
       }
-      const cab = caBundleValue($('#ct-cabundle').value, acme.caBundle);
+      const cab = caBundleValue(bundleCtl.text(), acme.caBundle);
       if (cab) {
         const n = new TextEncoder().encode(cab).length;
         if (n > ACME_CA_BUNDLE_MAX_BYTES) { showInvalid('CA bundle too large', `acme.caBundle: must be at most ${ACME_CA_BUNDLE_MAX_BYTES} bytes, got ${n}.`, $('#ct-cabundle')); return; }
@@ -8192,6 +8814,28 @@ function stripHeaderListError(names) {
   return '';
 }
 
+// stripIdentityHeaders, checked as model.validateStripIdentityHeaders does: at
+// most 64 header names, each once ("_" and "-" are one name), none of those
+// proxying or gpm itself needs. '' when the list is fine.
+const STRIP_IDENTITY_MAX = 64;
+const STRIP_IDENTITY_REFUSED = new Set([
+  'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade',
+  'host', 'cookie', 'authorization', 'accept', 'accept-encoding', 'expect', 'origin', 'range', 'proxy-connection',
+  'x-csrf-token', 'x-authentik-csrf', 'x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto', 'x-real-ip',
+]);
+function stripIdentityError(names) {
+  if (names.length > STRIP_IDENTITY_MAX) return `At most ${STRIP_IDENTITY_MAX} headers are allowed.`;
+  const seen = new Set();
+  for (const n of names) {
+    if (!HEADER_NAME_RE.test(n)) return `"${n}" is not a valid header name.`;
+    const k = n.toLowerCase().replace(/_/g, '-');
+    if (STRIP_IDENTITY_REFUSED.has(k) || /^(content|if|sec)-/.test(k)) return `"${n}" cannot be stripped: proxying, or gpm itself, needs it.`;
+    if (seen.has(k)) return `"${n}" is listed more than once (names are case-insensitive, and _ counts as -).`;
+    seen.add(k);
+  }
+  return '';
+}
+
 function makeSecurityHeaderRows(wrap, initial) {
   function addRow(name, raw) {
     const isStr = typeof raw === 'string';
@@ -8347,6 +8991,8 @@ async function redirectEditor(c, name) {
     if (!domains.length) { showInvalid('Domain required', 'Add at least one domain.', $('#ed-domains')); return null; }
     const td = $('#ed-tdomain').value.trim();
     if (!td) { showInvalid('Target required', 'Set the target domain.', $('#ed-tdomain')); return null; }
+    const tdBad = addressProblem('redirect', td, isNew ? [] : [o.targetDomain]);
+    if (tdBad) { showInvalid('Invalid target domain', tdBad, $('#ed-tdomain')); return null; }
     // absent-stays-absent: both controls always SHOW a value, so sending them
     // unconditionally materialises `targetScheme: auto` / `statusCode: 301` into
     // a file that never carried the key. Send each only when it was already
@@ -8394,6 +9040,7 @@ async function streamEditor(c, name) {
   const stlsSummary = stls.mode
     ? `${stls.mode}${arr(stls.sniMatch).length ? ', SNI ' + arr(stls.sniMatch).join(', ') : ''}${stls.certificateRef ? ', cert ' + stls.certificateRef : ''}`
     : 'none - the bytes are forwarded blind';
+  const connSummary = (n) => (n ? `at most ${plural(n, 'open connection', 'open connections')}` : 'no total cap');
   const streamAlSummary = selAl.length ? selAl.join(', ') : 'none - every client IP is accepted';
   c.innerHTML = editorHead('streams', meta, isNew, name) + `<div class="stack">
     ${identityCard('ed', o, { section: 'streams', isNew, placeholder: seed && seed.origName + '-copy', foldable: true })}
@@ -8429,6 +9076,12 @@ async function streamEditor(c, name) {
         </div>
       </div>
     `)}
+    ${foldHtml('ed-conns-card', 'TCP limits', connSummary(o.maxConns || 0), !!o.maxConns, `
+      <div class="field-group"><label>Maximum open connections</label><input class="field mono" id="ed-maxconns" data-hint="streamHost.maxConns" inputmode="numeric" value="${esc(o.maxConns || '')}" placeholder="no cap" />
+        <div class="hint" id="ed-maxconns-hint"></div>
+      </div>
+      <div class="hint">The idle timeout and the per-client cap have no control here: they are set through the API or in the file, and a save keeps them.</div>
+    `)}
     ${foldHtml('ed-stream-al-card', 'Access lists', streamAlSummary, selAl.length > 0, `
       <p class="muted" style="font-size:13.5px;margin:0 0 10px">Evaluated on the client IP before any upstream is dialled. Only literal IP rules and geo apply at L4. A list with basic-auth users, rules scoped to paths or methods, or rules backed by a source needs an HTTP request, so it is unavailable here.</p>
       <div class="check-list" id="ed-stream-al" data-hint="streamHost.accessLists">
@@ -8455,6 +9108,15 @@ async function streamEditor(c, name) {
       : 'TLS/SNI needs protocol tcp: a UDP datagram carries no ClientHello to read.';
   }
   refreshStreamTLS();
+  // maxConns is refused on a UDP stream, so the field is greyed out there.
+  function refreshMaxConns() {
+    const udp = $('#ed-proto').value === 'udp';
+    const why = 'Applies to TCP only; this stream is UDP.';
+    gateControl($('#ed-maxconns'), !udp, why);
+    $('#ed-maxconns-hint').textContent = udp ? why : 'From all clients together. A connection over the cap is closed before a TLS handshake or a backend dial. Blank or 0 sets no cap.';
+  }
+  refreshMaxConns();
+  $('#ed-proto').addEventListener('change', refreshMaxConns);
   $('#ed-tlsmode').addEventListener('change', refreshStreamTLS);
   $('#ed-proto').addEventListener('change', refreshStreamTLS);
   liveFoldSummaries($('#content'), {
@@ -8465,6 +9127,7 @@ async function streamEditor(c, name) {
       const ref = mode === 'terminate' ? $('#ed-streamcert').value : '';
       return `${mode}${sni.length ? ', SNI ' + sni.join(', ') : ''}${ref ? ', cert ' + ref : ''}`;
     },
+    'ed-conns-card': () => ($('#ed-maxconns').disabled ? 'TCP only' : connSummary(parseInt($('#ed-maxconns').value, 10) || 0)),
     'ed-stream-al-card': () => {
       const als = $$('#ed-stream-al input:checked').map((i) => i.value);
       return als.length ? als.join(', ') : 'none - every client IP is accepted';
@@ -8474,6 +9137,8 @@ async function streamEditor(c, name) {
     const lp = parseInt($('#ed-listen').value, 10); const fp = parseInt($('#ed-fport').value, 10); const fh = $('#ed-fhost').value.trim();
     if (isNaN(lp)) { showInvalid('Listen port required', 'Enter a listen port.', $('#ed-listen')); return null; }
     if (!fh || isNaN(fp)) { showInvalid('Target required', 'Set target host and port.', fh ? $('#ed-fport') : $('#ed-fhost')); return null; }
+    const fhBad = addressProblem('host', fh, isNew ? [] : [(o.target || {}).host]);
+    if (fhBad) { showInvalid('Invalid target host', fhBad, $('#ed-fhost')); return null; }
     const proto = $('#ed-proto').value;
     const body = { listenPort: lp, protocol: proto, target: { host: fh, port: fp } };
     const mode = $('#ed-tlsmode').value;
@@ -8489,8 +9154,11 @@ async function streamEditor(c, name) {
     }
     const als = $$('#ed-stream-al input:checked').map((i) => i.value);
     if (als.length) body.accessLists = als;
-    // The form has no controls for the TCP and UDP limits; keep values set through the API or YAML.
+    // Only maxConns has a control; keep the other TCP and UDP limits set through the API or YAML.
     if (proto !== 'udp') {
+      const mcRaw = $('#ed-maxconns').value.trim();
+      if (!/^\d*$/.test(mcRaw)) { showInvalid('Invalid connection cap', 'Maximum open connections must be a whole number, 0 or more. Blank sets no cap.', $('#ed-maxconns')); return null; }
+      if (Number(mcRaw)) body.maxConns = Number(mcRaw);
       if (o.idleTimeout) body.idleTimeout = o.idleTimeout;
       if (o.maxConnsPerSource) body.maxConnsPerSource = o.maxConnsPerSource;
     }
@@ -8600,6 +9268,19 @@ const SECRET_REF_RE = /^(\$\{(ENV|FILE):[^}]+\}\s*)+$/;
 function dnsToggleOn(v) {
   const s = String(v == null ? '' : v).trim();
   return SECRET_REF_RE.test(s) || /^(true|yes|1|on)$/i.test(s);
+}
+// dnsURLProblem is what a write refuses about a solver URL (model
+// DNSProvider.urlIssues): a URL without a host or for localhost while the
+// loopback switch is off, and user info in an acme-dns base URL. '' when fine.
+function dnsURLProblem(provider, url, allowLocal) {
+  const m = /^https?:\/\/([^/?#]*)/i.exec(url);
+  if (!m) return '';
+  const at = m[1].lastIndexOf('@');
+  const host = m[1].slice(at + 1).replace(/:\d*$/, '');
+  if (!allowLocal && !host) return "names no host, so it points at gpm's own host. Turn the loopback switch below on if the service really runs beside gpm.";
+  if (!allowLocal && /^localhost\.?$/i.test(host)) return 'points at localhost. Turn the loopback switch below on if the service really runs beside gpm.';
+  if (provider === 'acme-dns' && at !== -1) return 'must not contain user info (user:password@). The acme-dns account goes in Username and Password.';
+  return '';
 }
 function dnsProvider(id) { return DNS_PROVIDERS.find((p) => p.id === id) || DNS_PROVIDERS[0]; }
 
@@ -8745,6 +9426,12 @@ async function dnsEditor(c, name) {
       if (cfg.url && !SECRET_REF_RE.test(cfg.url) && !/^https?:\/\//.test(cfg.url)) {
         showInvalid('Invalid URL', 'config.url must be an http or https URL, or a ${ENV:...} or ${FILE:...} placeholder.', $('#ed-typed .dnsf[data-key="url"]')); return null;
       }
+      // The stored URL keeps working until it, or the switch, is changed.
+      const urlKey = p.id === 'webhook' ? 'url' : 'baseURL';
+      const same = !isNew && provId === current && cfg[urlKey] === storedCfg[urlKey]
+        && dnsToggleOn(cfg.allowInsecureLocal) === dnsToggleOn(storedCfg.allowInsecureLocal);
+      const urlBad = !same && cfg[urlKey] && dnsURLProblem(provId, cfg[urlKey], dnsToggleOn(cfg.allowInsecureLocal));
+      if (urlBad) { showInvalid(urlKey === 'url' ? 'Invalid URL' : 'Invalid base URL', `config.${urlKey} ${urlBad}`, $(`#ed-typed .dnsf[data-key="${urlKey}"]`)); return null; }
     } else {
       if (cfgCtl.masked()) { showInvalid('Secret masked', 'A credential is masked as ***. Replace it with a real value or a ${ENV:...} placeholder before saving.', $('#ed-config')); return null; }
       cfg = cfgCtl.get();
@@ -9330,12 +10017,16 @@ async function middlewareEditor(c, name) {
   syncBouncerProvider();
 
   const trigWrap = $('#guard-triggers'); const trigCtls = [];
+  let trigSeq = 0;
   function trigRow(t) {
+    const ci = 'trig-ci-' + (++trigSeq);
     t = t || {}; const d = document.createElement('div'); d.className = 'sub-block';
     d.innerHTML = `<div class="row-between" style="margin-bottom:8px"><span class="ci-ty">trigger</span><button class="icon-btn trig-del" type="button" aria-label="Remove trigger">${ICON.x}</button></div>
       <div class="field-group"><label>Name</label><input class="field mono trig-name" data-hint="middleware.guard.triggers.name" value="${esc(t.name || '')}" placeholder="optional, e.g. xmlrpc" />
         <div class="hint">Optional. A denial by a named trigger shows in Analytics as the signature <span class="mono">guard:&lt;name&gt;</span>.</div></div>
       <div class="field-group"><label>Paths</label><div class="chip-input trig-paths" data-hint="middleware.guard.triggers.paths"></div></div>
+      <div class="field-group"><label>Path match</label><select class="field mono trig-match" data-hint="middleware.guard.triggers.pathMatch">${enumOptions('guardPathMatch', [t.pathMatch === 'exact' ? 'exact' : '', 'trailing-slash', 'prefix'], t.pathMatch || '')}</select></div>
+      <div class="toggle-line"><div class="tl-text"><div class="nm">Ignore letter case</div><div class="ds">Compare the paths without regard to upper and lower case</div></div>${switchHtml(ci, !!t.caseInsensitive, 'Ignore letter case', 'middleware.guard.triggers.caseInsensitive')}</div>
       <div class="field-group"><label>Methods</label><div class="chip-input trig-methods" data-hint="middleware.guard.triggers.methods"></div></div>
       <div class="field-group"><label>Query equals</label><div class="trig-query" data-hint="middleware.guard.triggers.queryEquals"></div><button class="btn ghost sm trig-addq" type="button" style="margin-top:6px">${ICON.plus}Add</button></div>`;
     trigWrap.appendChild(d);
@@ -9343,7 +10034,17 @@ async function middlewareEditor(c, name) {
     const methodsCtl = makeChipInput(d.querySelector('.trig-methods'), arr(t.methods), 'add method...');
     const queryCtl = makeKVRows(d.querySelector('.trig-query'), t.queryEquals || {}, 'arg', 'value', false);
     d.querySelector('.trig-addq').addEventListener('click', () => queryCtl.addRow('', ''));
-    const ctl = { pathsCtl, methodsCtl, queryCtl, nameEl: d.querySelector('.trig-name') };
+    const ctl = { d, ci, _orig: t, pathsCtl, methodsCtl, queryCtl, nameEl: d.querySelector('.trig-name'), matchEl: d.querySelector('.trig-match') };
+    // Both only say how the paths are compared, so without a path they are
+    // greyed out and not sent; the API refuses them there.
+    const syncMatch = () => {
+      const has = pathsCtl.get().length > 0;
+      gateControl(ctl.matchEl, has, 'Add a path first.');
+      gateControl(document.getElementById(ci), has, 'Add a path first.');
+    };
+    d.querySelector('.trig-paths').addEventListener('chipchange', syncMatch);
+    d.querySelector('.trig-paths').addEventListener('input', syncMatch);
+    syncMatch();
     d.querySelector('.trig-del').addEventListener('click', () => { d.remove(); const i = trigCtls.indexOf(ctl); if (i >= 0) trigCtls.splice(i, 1); });
     trigCtls.push(ctl);
   }
@@ -9371,15 +10072,26 @@ async function middlewareEditor(c, name) {
       body.headers = spec;
     } else if (t === 'guard') {
       const triggers = [];
+      let badPath = null;
       trigCtls.forEach((ctl) => {
-        const tr = {}; const p = ctl.pathsCtl.get(); const m = ctl.methodsCtl.get(); const q = ctl.queryCtl.get();
+        // Laid over the loaded trigger, so a key without a control survives.
+        const tr = Object.assign({}, ctl._orig);
+        ['name', 'paths', 'methods', 'queryEquals', 'pathMatch', 'caseInsensitive'].forEach((k) => { delete tr[k]; });
+        const p = ctl.pathsCtl.get(); const m = ctl.methodsCtl.get(); const q = ctl.queryCtl.get();
         const nm = ctl.nameEl ? ctl.nameEl.value.trim() : '';
         if (nm) tr.name = nm;
-        if (p.length) tr.paths = p;
+        if (p.length) {
+          tr.paths = p;
+          if (ctl.matchEl.value) tr.pathMatch = ctl.matchEl.value;
+          if (isOn(ctl.ci)) tr.caseInsensitive = true;
+          const rel = (tr.pathMatch || tr.caseInsensitive) && p.find((x) => x[0] !== '/');
+          if (rel && !badPath) badPath = { path: rel, el: ctl.d.querySelector('.trig-paths') };
+        }
         if (m.length) tr.methods = m;
         if (Object.keys(q).length) tr.queryEquals = q;
         if (Object.keys(tr).length) triggers.push(tr);
       });
+      if (badPath) { showInvalid('Invalid trigger path', `"${badPath.path}" must start with "/" when a path match or Ignore letter case is set.`, badPath.el); return null; }
       if (!triggers.length) { showInvalid('Trigger required', 'Add at least one guard trigger.', $('#guard-triggers')); return null; }
       const spec = { triggers };
       const allow = guardAllowCtl.get(); if (allow.length) spec.allowFrom = allow;
@@ -9578,7 +10290,7 @@ async function clientCAEditor(c, name) {
   const hasCRL = !!(o.crlFile || o.crlPEM);
 
   const pastePanel = `<div class="field-group"><label>CA certificate (PEM)</label>
-      <textarea class="field mono" id="ed-capem" data-hint="clientCA.caPEM" rows="10" placeholder="-----BEGIN CERTIFICATE-----">${esc(o.caPEM || '')}</textarea>
+      <textarea class="field mono" id="ed-capem" data-hint="clientCA.caPEM" rows="10" placeholder="-----BEGIN CERTIFICATE-----"></textarea>
       <div class="hint">One or more certificates, or a <span class="mono">\${FILE:...}</span> placeholder. Public material only - never a private key.</div>
     </div>`;
   const generatePanel = `<div class="field-group"><label>Common name</label>
@@ -9614,7 +10326,7 @@ async function clientCAEditor(c, name) {
           <input class="field mono" id="ed-crlfile" data-hint="clientCA.crlFile" value="${esc(o.crlFile || '')}" placeholder="corp.crl" />
         </div>` },
       { v: 'inline', label: 'Inline PEM', panel: `<div class="field-group"><label>CRL (PEM)</label>
-          <textarea class="field mono" id="ed-crlpem" data-hint="clientCA.crlPEM" rows="5" placeholder="-----BEGIN X509 CRL-----">${esc(o.crlPEM || '')}</textarea>
+          <textarea class="field mono" id="ed-crlpem" data-hint="clientCA.crlPEM" rows="5" placeholder="-----BEGIN X509 CRL-----"></textarea>
           <div class="hint">For a small list kept in git.</div>
         </div>` },
     ], o.crlPEM ? 'inline' : 'file') +
@@ -9654,8 +10366,12 @@ async function clientCAEditor(c, name) {
     + (isNew ? configStack : `<div class="form-grid">${configStack}${actionStack}</div>`)
     + saveBar('clientcas', isNew, meta.addLabel);
 
+  // Stored certificate text starts masked. caBundleValue sends an unedited
+  // value back as the stored bytes, whether or not it was shown.
+  const caCtl = wirePemField($('#ed-capem'), o.caPEM, { label: 'CA certificate', required: true });
+  const crlCtl = wirePemField($('#ed-crlpem'), o.crlPEM, { label: 'CRL' });
   wireEditor('clientcas', 'client-cas', meta, isNew, name || o.name, o, () => {
-    const caPEM = $('#ed-capem').value.trim();
+    const caPEM = caBundleValue(caCtl.text(), o.caPEM);
     if (!caPEM) { showInvalid('CA required', 'Paste the CA certificate PEM, or switch to "Generate new CA".', $('#ed-capem')); return null; }
     // Each either/or pair resolves through resolvePair, so only one side is ever
     // submitted AND merely toggling the picker to look at the other side is a
@@ -9663,7 +10379,7 @@ async function clientCAEditor(c, name) {
     // value on the other side (revocation or issuance quietly switching off).
     let file, inline, keyFile, keyPEM;
     if (segValue('crl') === 'inline') {
-      [inline, file] = resolvePair($('#ed-crlpem').value.trim(), o.crlFile || '');
+      [inline, file] = resolvePair(caBundleValue(crlCtl.text(), o.crlPEM), o.crlFile || '');
     } else {
       [file, inline] = resolvePair($('#ed-crlfile').value.trim(), o.crlPEM || '');
     }
@@ -9678,7 +10394,8 @@ async function clientCAEditor(c, name) {
     const body = { caPEM };
     if (file) body.crlFile = file;
     if (inline) body.crlPEM = inline;
-    const policy = $('#ed-crlpolicy').value;
+    // An explicit fail-closed reads as the default in the select; it is kept.
+    const policy = $('#ed-crlpolicy').value || (o.crlPolicy === 'fail-closed' ? 'fail-closed' : '');
     if (policy && (file || inline)) body.crlPolicy = policy;
     if (keyFile) body.caKeyFile = keyFile;
     if (keyPEM) body.caKeyPEM = keyPEM;
@@ -9716,7 +10433,7 @@ async function clientCAEditor(c, name) {
   // The two folds' summaries follow the form, on the same rule as their render.
   liveFoldSummaries($('#content'), {
     'crl-card': () => {
-      const v = segValue('crl') === 'inline' ? ($('#ed-crlpem').value.trim() ? 'inline PEM' : '') : $('#ed-crlfile').value.trim();
+      const v = segValue('crl') === 'inline' ? (crlCtl.text().trim() ? 'inline PEM' : '') : $('#ed-crlfile').value.trim();
       return v ? `${v}, ${$('#ed-crlpolicy').value || 'fail-closed'}` : 'not configured - a revoked certificate passes until it expires';
     },
     'cakey-card': () => {
@@ -10145,6 +10862,7 @@ async function upstreamGroupEditor(c, name) {
     const ups = [];
     let bad = null;
     let aborted = false;
+    const heldHosts = isNew ? [] : initial.map((u) => u.host);
     clearRowErrors(upsWrap);
     for (const ctl of upCtls) {
       if (bad || aborted) break;
@@ -10154,6 +10872,8 @@ async function upstreamGroupEditor(c, name) {
       if (!host && isNaN(port)) continue; // fully empty row: skip
       // A half-filled member is marked on its own row, like a location row.
       if (!host || isNaN(port)) { markRowError(row, host ? 'This upstream needs a port.' : 'This upstream needs a host.'); bad = row.querySelector(host ? '.up-port' : '.up-host'); break; }
+      const hostBad = addressProblem('host', host, heldHosts);
+      if (hostBad) { markRowError(row, 'Upstream host: ' + hostBad); showInvalid('Invalid upstream host', hostBad, row.querySelector('.up-host')); return null; }
       // Merged over the stored member for the same reason as the host editor's
       // upstream: path, hostHeader and tls must survive a save that does not touch them.
       const up = Object.assign({}, ctl._orig, { scheme: row.querySelector('.up-scheme').value, host, port });
@@ -10715,6 +11435,7 @@ const LOG_FIELDS = {
   country: 'an ISO country code such as US (needs a GeoIP database)',
   source: 'internal (private, loopback, link-local or a configured internal network) or external',
   deny: 'the tier that refused the request, such as path-block, access-list or rate-limit; -deny:path-block hides those',
+  cutshort: 'yes: the response ended early, because the client left or the upstream broke off',
 };
 // clientHit matches one client alternative: a CIDR or bare IP by address,
 // @name by the literal allow networks of that access list (nets is
@@ -10736,6 +11457,7 @@ function logRec(e, nets) {
       method: fvals(e.method), host: fvals(e.host), path: fvals(e.path), status: fvals(e.status, cls),
       client: fvals(e.client), slow: fvals(e.durMs >= 1000 ? 'yes' : 'no'), country: fvals(e.country || ''),
       source: fvals(e.source || ''), deny: fvals(e.deny || ''),
+      cutshort: fvals(e.cutShort ? 'yes' : 'no'),
     },
     m: { client: (alt) => clientHit(e.client, alt, nets) },
   };
@@ -10765,7 +11487,7 @@ function logRowHtml(e, i) {
       <td class="mono col-method">${esc(e.method || '')}</td>
       <td class="mono col-host"><span class="cp"><span class="trunc cp-text" title="${esc(e.host || '')}">${esc(e.host || '')}</span>${cpBtn(e.host, 'host')}</span></td>
       <td class="mono col-path"><span class="cp"><span class="trunc cp-text" title="${esc(e.path || '')}">${esc(e.path || '')}</span>${cpBtn(e.path, 'path')}</span></td>
-      <td class="col-status" data-v="${esc(e.status)}"><span class="chip ${statusClass}">${esc(e.status)}</span>${e.deny ? ` <span class="chip kind cyan" title="${esc('Refused by ' + e.deny)}">${esc(e.deny)}</span>` : ''}</td>
+      <td class="col-status" data-v="${esc(e.status)}"><span class="chip ${statusClass}">${esc(e.status)}</span>${e.deny ? ` <span class="chip kind cyan" title="${esc('Refused by ' + e.deny)}">${esc(e.deny)}</span>` : ''}${e.cutShort ? ' <span class="chip kind warn" title="The response ended early: the client left or the upstream broke off">cut short</span>' : ''}</td>
       <td class="mono col-num" data-v="${esc(e.durMs)}">${esc(e.durMs)}ms</td>
       <td class="mono col-num" data-v="${esc(e.bytes || 0)}">${esc(fmtBytes(e.bytes || 0))}</td>
       <td class="mono faint col-client"><span class="cp"><span class="trunc cp-text" title="${esc(e.client || '')}">${esc(e.client || '')}</span>${cpBtn(e.client, 'client address')}</span></td>
@@ -10921,7 +11643,7 @@ async function viewLogs(c) {
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
     let text, type;
     if (fmt === 'csv') {
-      const cols = ['time', 'method', 'host', 'path', 'status', 'durMs', 'bytes', 'client'].concat(logsGeo ? ['country'] : []).concat(['source', 'deny']);
+      const cols = ['time', 'method', 'host', 'path', 'status', 'durMs', 'bytes', 'client'].concat(logsGeo ? ['country'] : []).concat(['source', 'deny', 'cutShort']);
       text = [cols.join(',')].concat(rows.map((e) => cols.map((k) => csvCell(e[k])).join(','))).join('\r\n') + '\r\n';
       type = 'text/csv';
     } else {
@@ -11044,7 +11766,9 @@ async function showDiff(q) {
   const summary = files.length
     ? `<ul class="diff-files">${files.map((f) => `<li><span class="chip ${f.status === 'added' ? 'ok' : f.status === 'deleted' ? 'err' : ''}">${esc(f.status)}</span><span class="mono trunc" title="${esc(f.path)}">${esc(f.oldPath ? f.oldPath + ' -> ' + f.path : f.path)}</span><span class="mono diff-count"><span class="diff-add">+${f.additions}</span> <span class="diff-del">-${f.deletions}</span></span></li>`).join('')}</ul>`
     : '<p class="muted">No file changed between these two points.</p>';
-  const lines = String(d.patch || '').split('\n').map((l) => {
+  const patch = String(d.patch || '');
+  const masked = maskPem(patch, 'diff');
+  const render = (text) => text.split('\n').map((l) => {
     let cls = '';
     if (l.startsWith('diff --git ')) cls = 'diff-file';
     else if (l.startsWith('@@')) cls = 'diff-hunk';
@@ -11054,20 +11778,39 @@ async function showDiff(q) {
     return `<span class="${cls}">${esc(l)}</span>`;
   }).join('\n');
   const body = summary
-    + (files.length ? `<pre class="diff">${lines}</pre>` : '')
+    + (files.length ? `${masked.hidden ? `<div class="pem-doc-bar">${pemDocToggleHtml(masked)}</div>` : ''}<pre class="diff">${render(masked.text)}</pre>` : '')
     + (d.truncated ? '<p class="hint warn">The patch was cut at 2 MiB; the file list above is complete.</p>' : '');
-  await confirmModal({ title, body, wide: true, closeOnly: true, confirmLabel: 'Close', danger: false, keepOnNavigate: false });
+  await confirmModal({ title, body, wide: true, closeOnly: true, confirmLabel: 'Close', danger: false, keepOnNavigate: false,
+    onOpen: (wrap) => wirePemDoc(wrap, wrap.querySelector('pre.diff'), patch, masked, render) });
 }
 
+// A refused revert or restore names what is wrong with that version, which a
+// toast does not leave time to read: it gets the banner a refused save gets.
+function showRefused(e, title) {
+  if (e && e.status >= 400 && e.status < 500) showSaveError(e, title); else toastErr(e, title);
+}
+
+// The commit subjects gpm writes about objects. An object name is lower-case
+// letters, digits, ".", "_" and "-", so none of them can hold certificate text.
+const OBJECT_NAME = '[a-z0-9](?:[a-z0-9._-]{0,251}[a-z0-9])?';
+const GPM_SUBJECT_RE = new RegExp(`^(?:(?:${Object.keys(KIND_PLURAL).join('|')}) "${OBJECT_NAME}": (?:update|delete)|Revert (?:${Object.keys(KIND_PLURAL).join('|')})/${OBJECT_NAME} to [0-9a-f]{4,64}|AccessList "${OBJECT_NAME}": migrate basicAuth to middleware "${OBJECT_NAME}")$`);
+
 async function viewHistory(c) {
-  const items = arr((await api('/api/history')).data);
+  // Only a commit made by hand can hold certificate text in its subject or
+  // author. Masking is for display: the object is read from the subject as
+  // committed, and a subject with something to hide names none.
+  const subject = (v) => (GPM_SUBJECT_RE.test(v || '') ? v : maskPem(v, 'subject').text);
+  const items = arr((await api('/api/history')).data).map((h) => {
+    const message = subject(h.message);
+    return Object.assign({}, h, { message, author: subject(h.author), email: subject(h.email), object: message === (h.message || '') ? parseObjectCommit(h.message) : null });
+  });
   // GET /api/history/diff is admin scope (the patch carries whole object
   // files, api-token digests included), so the read-only role gets no diff
   // controls rather than buttons that 403.
   const canDiff = !isRoleReadOnly();
   const HIST_FIELDS = { author: 'commit author', kind: 'object kind of a single-object change', name: 'object name', action: 'update, delete, import, restore, revert or settings', hash: 'commit hash' };
   const histRecs = items.map((h) => {
-    const obj = parseObjectCommit(h.message);
+    const obj = h.object;
     const action = obj ? 'update' : ((/^(delete|import|restore|revert|settings)/i.exec(historyText(h.message) || '') || [''])[0].toLowerCase());
     return {
       blob: [h.message, historyText(h.message), h.author, h.email, h.hash].join(' ').toLowerCase(),
@@ -11090,7 +11833,7 @@ async function viewHistory(c) {
     </div>` : ''}
     <div class="card">
       ${items.length ? `<div class="timeline">${items.map((h, i) => {
-        const obj = parseObjectCommit(h.message);
+        const obj = h.object;
         // Buttons, not spans: these commit a config change, so they have to be
         // tabbable and operable from the keyboard like every other action here.
         const scoped = obj ? `<button type="button" class="revert" data-revert-obj="${esc(h.hash)}" data-obj-plural="${esc(obj.plural)}" data-obj-name="${esc(obj.name)}" data-obj-kind="${esc(obj.kind)}" title="Revert only ${esc(kindSingular(obj.kind))} &quot;${esc(obj.name)}&quot; to this version; every other object is left untouched">Revert this object</button>` : '';
@@ -11163,11 +11906,11 @@ async function viewHistory(c) {
       const res = await fetch('/api/restore', { method: 'POST', credentials: 'same-origin', headers: { 'X-CSRF-Token': csrfToken }, body: f });
       redirectOn401(res);
       const data = await res.json().catch(() => null);
-      if (!res.ok) throw new Error((data && data.error) || `Restore failed (${res.status})`);
+      if (!res.ok) { const err = new Error(maskPem((data && data.error) || `Restore failed (${res.status})`).text); err.status = res.status; throw err; }
       toast('Restored', data && data.commit ? `committed <span class="sha">${esc(shortSha(data.commit))}</span>` : 'configuration restored', 'ok', { html: true });
       refreshHeadSha();
       if (c.isConnected) await route();
-    } catch (e) { toastErr(e, 'Could not restore the archive'); } finally { fileInput.value = ''; }
+    } catch (e) { showRefused(e, 'Could not restore the archive'); } finally { fileInput.value = ''; }
   });
   c.querySelectorAll('[data-revert]').forEach((el) => {
     el.addEventListener('click', async () => {
@@ -11185,7 +11928,7 @@ async function viewHistory(c) {
         toast('Reverted', r.data && r.data.commit ? `committed <span class="sha">${esc(shortSha(r.data.commit))}</span>` : 'config reverted', 'ok', { html: true });
         refreshHeadSha();
         if (c.isConnected) await route();
-      } catch (e) { toastErr(e, 'Could not revert the config'); }
+      } catch (e) { showRefused(e, 'Could not revert the config'); }
     });
   });
   c.querySelectorAll('[data-revert-obj]').forEach((el) => {
@@ -11207,7 +11950,7 @@ async function viewHistory(c) {
         toast('Reverted', r.data && r.data.commit ? `${esc(capFirst(kind))} ${esc(name)}, committed <span class="sha">${esc(shortSha(r.data.commit))}</span>` : `${esc(capFirst(kind))} ${esc(name)} reverted`, 'ok', { html: true });
         refreshHeadSha();
         if (c.isConnected) await route();
-      } catch (e) { toastErr(e, `Could not revert ${name}`); }
+      } catch (e) { showRefused(e, `Could not revert ${name}`); }
     });
   });
 }
@@ -11492,6 +12235,12 @@ async function viewSettings(c, tab) {
         <div class="hint" style="margin-top:6px">With no extension, name or glob the list is off and nothing in this section is saved.</div>
       </div>
       <div class="card form-section" style="margin-top:16px">
+        <p class="section-label">Request limits</p>
+        <div class="field-group" style="max-width:320px"><label>Longest request target (bytes)</label><input class="field mono" id="set-maxtarget" data-hint="settings.requestLimits.maxTargetBytes" data-path="requestLimits.maxTargetBytes" value="${esc((s.requestLimits || {}).maxTargetBytes || '')}" placeholder="off" inputmode="numeric" />
+          <div class="hint">Path plus query string, as the client sent it. A longer one is answered with <span class="mono">414</span> before any host or gate is looked at. 4096 to 1048576; blank or 0 is off.</div>
+        </div>
+      </div>
+      <div class="card form-section" style="margin-top:16px">
         <p class="section-label">Analytics</p>
         <p class="muted" style="font-size:13.5px;margin:0 0 10px">The traffic collector behind <a href="#/analytics">Analytics</a>: every finished request is handed to a background worker (one queue send on the request path), which resolves the client's country, labels scanner patterns and keeps bounded hourly aggregates. Closed hours are rolled up into <span class="mono">analytics.db</span> next to the session database.</p>
         <div class="toggle-line"><div class="tl-text"><div class="nm">Collect traffic analytics</div><div class="ds">Off costs nothing per request; the Analytics page says it is off</div></div>${switchHtml('set-an-on', !!an.enabled, 'Collect traffic analytics', 'settings.analytics.enabled')}</div>
@@ -11530,6 +12279,13 @@ async function viewSettings(c, tab) {
         <p class="muted" style="font-size:13.5px;margin:0 0 10px">Fleet-default list of header names removed from proxied upstream responses (<span class="mono">Server</span>, <span class="mono">X-Powered-By</span>, ...). Only what the upstream sent is touched - never a header gpm adds. Any proxy host can add its own names in its editor; the lists are unioned.</p>
         <div class="chip-input" id="set-striphdrs" data-hint="settings.stripResponseHeaders" data-path="stripResponseHeaders"></div>
         <div class="hint" style="margin-top:6px">Hop-by-hop and response-semantic names (Content-Type, Content-Length, Content-Encoding, Location, Vary, the WebSocket handshake) are refused on save. Set-Cookie and WWW-Authenticate are allowed but sharp: stripping them breaks the app's own sessions or its basic-auth challenge.</div>
+      </div>
+      <div class="card form-section" style="margin-top:16px">
+        <p class="section-label">Strip client identity headers</p>
+        <p class="muted" style="font-size:13.5px;margin:0 0 10px">Request header names a client may not send, on top of the identity headers gpm always removes (<span class="mono">Remote-User</span>, <span class="mono">X-Forwarded-User</span>, ...). Add the name a backend of yours trusts to say who the user is. A header a gate sets itself still reaches the upstream.</p>
+        <div class="field-group"><label>Header names</label><div class="chip-input" id="set-stripident" data-hint="settings.stripIdentityHeaders" data-path="stripIdentityHeaders"></div>
+          <div class="hint">Applies to every proxy host. Names proxying or gpm needs are refused, such as Host, Cookie, Authorization, Content-*, Sec-* and X-Forwarded-For.</div>
+        </div>
       </div>
       <div class="card form-section" style="margin-top:16px">
         <p class="section-label">Error pages</p>
@@ -11708,6 +12464,7 @@ async function viewSettings(c, tab) {
       added ? `${plural(added, 'header', 'headers')} added. Review them, then save.` : 'Every recommended header is already listed.', added ? 'ok' : '');
   });
   const stripCtl = makeChipInput($('#set-striphdrs'), arr(s.stripResponseHeaders), 'add header...');
+  const stripIdentCtl = makeChipInput($('#set-stripident'), arr(s.stripIdentityHeaders), 'add header...');
   const pathBlockCtl = wirePathBlockBlock('set-pb', s.pathBlock);
 
   // The migrate switch only matters once the prefix field actually differs
@@ -11870,6 +12627,21 @@ async function viewSettings(c, tab) {
     const stripErr = stripHeaderListError(stripHdrs);
     if (stripErr) { showInvalid('Invalid strip header', stripErr, $('#set-striphdrs')); return; }
     if (stripHdrs.length) body.stripResponseHeaders = stripHdrs;
+
+    const stripIdent = stripIdentCtl.get();
+    const identErr = stripIdentityError(stripIdent);
+    if (identErr) { showInvalid('Invalid identity header', identErr, $('#set-stripident')); return; }
+    if (stripIdent.length) body.stripIdentityHeaders = stripIdent;
+
+    // requestLimits, laid over the stored block. Off leaves the key out.
+    const targetRaw = $('#set-maxtarget').value.trim();
+    const maxTarget = Number(targetRaw || 0);
+    if (!/^\d*$/.test(targetRaw) || (maxTarget !== 0 && (maxTarget < 4096 || maxTarget > 1048576))) {
+      showInvalid('Request target limit out of range', 'The longest request target must be 4096 to 1048576 bytes. Leave it blank, or set 0, to turn the limit off.', $('#set-maxtarget'));
+      return;
+    }
+    const requestLimits = optionalBlock(s.requestLimits, 'maxTargetBytes', maxTarget);
+    if (requestLimits) body.requestLimits = requestLimits;
 
     // pathBlock (the fleet path block list) is owned by the block above. With
     // no extension, name or glob the key is left off the body entirely: the API
@@ -12381,6 +13153,8 @@ async function runHostWizard() {
         if (!HOST_NAME_RE.test(d.name)) return 'The name must be lowercase letters, digits, dots, - or _, and start and end with a letter or digit.';
         if (existing.has(d.name)) return `A proxy host named "${d.name}" already exists. Pick another name, or edit that host from the list.`;
         if (!d.host) return 'Enter the upstream host or IP address.';
+        const hostBad = addressProblem('host', d.host);
+        if (hostBad) return 'Upstream host: ' + hostBad;
         const port = parseInt(d.port, 10);
         if (isNaN(port) || port < 1 || port > 65535 || String(port) !== d.port) return 'Enter a port between 1 and 65535.';
         if (d.path && d.path[0] !== '/') return 'A base path must start with "/".';
@@ -12563,7 +13337,7 @@ async function runHostWizard() {
       const note = extra.length ? `The steps cover the basics; this YAML also sets ${extra.join(', ')}, which the wizard would leave out.` : '';
       return {
         draft: nd,
-        invalid: data.valid === false ? (data.error || 'The server could not validate this object.') : '',
+        invalid: data.valid === false ? maskPem(data.error || 'The server could not validate this object.').text : '',
         note,
         // The editor opens on the pasted object minus what a hand-made host
         // must not carry: ownership labels (discovery would delete the host as
@@ -12712,7 +13486,9 @@ async function runCertWizard() {
               <div class="hint">A profile name the CA lists in its directory. Blank uses the CA's default.</div></div>
             <div class="field-group" id="wz-ct-bundle-group"${p.id === 'custom' ? '' : ' hidden'}><label>CA bundle (private CA)</label><textarea class="field mono" id="wz-ct-bundle" rows="4" style="min-height:0" spellcheck="false" placeholder="-----BEGIN CERTIFICATE----- or \${FILE:/run/secrets/acme-ca.pem}" data-hint="certificate.acme.caBundle"></textarea>
               <div class="hint">Only for a CA whose directory is not trusted by the system roots. Blank trusts the system roots.</div></div>`)}`;
-        pane.querySelector('#wz-ct-bundle').value = d.caBundle;
+        // Masked once it holds text: after an import, and when the step is
+        // opened again.
+        const bundleCtl = wirePemField(pane.querySelector('#wz-ct-bundle'), d.caBundle, { label: 'CA bundle' });
         const sw = pane.querySelector('#wz-ct-eab');
         const dirEl = pane.querySelector('#wz-ct-dir');
         // Same EAB rule as the editor, on a certificate that is always new: a
@@ -12758,7 +13534,7 @@ async function runCertWizard() {
             dd.kid = pane.querySelector('#wz-ct-kid').value.trim();
             dd.hmac = pane.querySelector('#wz-ct-hmac').value.trim();
             dd.profile = pane.querySelector('#wz-ct-profile').value.trim();
-            dd.caBundle = pane.querySelector('#wz-ct-bundle').value.trim();
+            dd.caBundle = caBundleValue(bundleCtl.text(), dd.caBundle);
           },
         };
       },
@@ -12770,6 +13546,8 @@ async function runCertWizard() {
         const ca = caPresetFor(d.dirURL);
         if (d.preset === 'custom' && !d.dirURL.trim()) return "Enter the CA's directory URL, or pick a CA from the list.";
         if (!d.email) return 'Enter the account email; the CA requires one for the ACME account.';
+        const emailBad = addressProblem('email', d.email);
+        if (emailBad) return 'Account email: ' + emailBad;
         if (ca.eab === 'required' && !d.eab) return `${caEABText(ca)}: enter the EAB key ID and the HMAC key.`;
         if (d.eab && (!d.kid || !d.hmac)) return 'Enter both the EAB key ID and the HMAC key.';
         if (d.eab && d.hmac === '***') return 'The EAB HMAC key reads *** - replace it with a ${ENV:...} or ${FILE:...} placeholder.';
@@ -12867,8 +13645,10 @@ async function runCertWizard() {
           }
           // The dry run stamps its own createdAt/updatedAt, which Add restamps.
           const yaml = String(y.yaml || '').split('\n').filter((l) => !/^(createdAt|updatedAt):/.test(l)).join('\n');
-          slot.outerHTML = `<div class="code-head"><span>${esc(y.path || '')}</span><button class="btn plain sm" type="button" id="wz-copy">Copy</button></div><pre class="code">${yamlHtml(yaml)}</pre>
+          const masked = maskPem(yaml, 'yaml');
+          slot.outerHTML = `<div class="code-head"><span>${esc(y.path || '')}</span><span class="code-acts">${pemDocToggleHtml(masked)}<button class="btn plain sm" type="button" id="wz-copy"${masked.hidden ? ' title="Copies the whole document, with the certificate text"' : ''}>Copy</button></span></div><pre class="code">${yamlHtml(masked.text)}</pre>
             <p class="hint">createdAt and updatedAt are stamped when you add the certificate.</p>`;
+          wirePemDoc(pane, pane.querySelector('pre.code'), yaml, masked, yamlHtml);
           pane.querySelector('#wz-copy').addEventListener('click', (e) => copyText(yaml, e.currentTarget));
         } catch (e) {
           if (tok !== reviewSeq || !pane.isConnected) return null;
@@ -12944,7 +13724,7 @@ async function runCertWizard() {
         extra.length ? `The steps cover the basics; this YAML also sets ${extra.join(', ')}, which the wizard would leave out.` : '',
         masked ? 'A literal EAB HMAC key is not carried over by an import; enter it as a ${ENV:...} or ${FILE:...} placeholder.' : '',
       ].filter(Boolean).join(' ');
-      return { draft: nd, invalid: data.valid === false ? (data.error || 'The server could not validate this object.') : '', note, full };
+      return { draft: nd, invalid: data.valid === false ? maskPem(data.error || 'The server could not validate this object.').text : '', note, full };
     },
     onFinish: async (d) => {
       // Create-only: the server answers 409 for a stored name instead of

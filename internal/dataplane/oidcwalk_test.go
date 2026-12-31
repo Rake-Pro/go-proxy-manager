@@ -943,13 +943,37 @@ func TestOIDCWalk(t *testing.T) {
 		}
 		mustServe(t, gone.login(page, "staff1", false), app+"after-revoke")
 
-		// (c) There is no sign-out path: /__gpm/oidc/logout is an ordinary path
-		// that reaches the upstream with the session. This pins the documented
-		// behaviour ("No sign-out URL" in docs/how-to/per-host-sso.md) and must
-		// change with it.
-		const logout = "https://app.example.com/__gpm/oidc/logout"
-		mustServe(t, live.get(logout), logout)
+		// (c) The sign-out path. Opening it changes nothing; its button signs
+		// this browser out here and at the provider, which sends the browser back
+		// to the signed-out page. A copy of the cookie outlives that, as
+		// docs/how-to/per-host-sso.md says.
+		const logout = "https://app.example.com" + oidcLogoutPath
+		copied := *live.cookie(app, oidcSessionCookie)
+		up = b.up.count()
+		if res = live.get(logout); res.Status != http.StatusOK || !strings.Contains(res.Body, "<form") || b.up.count() != up {
+			t.Fatalf("GET %s: got %d %q", logout, res.Status, res.Body)
+		}
 		mustServe(t, live.get(app), app)
+		up = b.up.count()
+		req, err := http.NewRequest(http.MethodPost, logout, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Origin", "https://app.example.com")
+		res = live.do(req)
+		if res.Status != http.StatusOK || res.URL.String() != logout || !strings.Contains(res.Body, "You are signed out") || !res.visited("/logout") {
+			t.Fatalf("sign-out ended with %d on %s %q (hops %v)", res.Status, res.URL, res.Body, hopTrail(res.Hops))
+		}
+		if live.cookie(app, oidcSessionCookie) != nil || b.up.count() != up {
+			t.Fatal("the browser still holds the session, or the sign-out reached the upstream")
+		}
+		if res = live.get(app); !res.loginPage() {
+			t.Fatalf("after signing out: got %d on %s, want the provider's login page", res.Status, res.URL)
+		}
+		thief := b.browser()
+		copied.Path, copied.Secure = "/", true
+		thief.setCookie(app, &copied)
+		mustServe(t, thief.get(app), app)
 	})
 
 	t.Run("where the gate sits", func(t *testing.T) {

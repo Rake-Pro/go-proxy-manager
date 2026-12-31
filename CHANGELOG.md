@@ -7,6 +7,37 @@ All notable changes to go-proxy-manager are documented here. The format follows
 
 ### Added
 
+- Access-log redaction: `accessLog.redactPaths` on proxy hosts and on discovery
+  templates and profiles keeps the rest of a path behind the listed prefixes out
+  of the access log, the log lines and the analytics events, also for requests to
+  a disabled host, up to 64 prefixes per host. The host editor and the discovery
+  forms have a field for it.
+- Request target limit: `settings.requestLimits.maxTargetBytes` answers a longer
+  path plus query string with `414` before any gate or upstream (off by default;
+  4096 to 1048576). Editable under Settings, General.
+- Total connection cap for TCP stream hosts: `maxConns` caps the open connections
+  from all clients together. Editable in the stream editor.
+- `cutShort` on access-log lines and `GET /api/logs` entries marks a response
+  that ended early. The Access Logs page shows it as a badge, filters on it with
+  `cutshort:yes` and exports it.
+- Certificate pin for the Pi-hole: `dnsSync.pihole.tls.pinnedCertSHA256` accepts
+  the Pi-hole's self-signed certificate by its SHA-256 fingerprint, so the app
+  password travels over HTTPS. Editable under Integrations, DNS sync.
+- Guard triggers take `pathMatch` (`exact`, the default, `trailing-slash` or
+  `prefix`) and `caseInsensitive`. Both are in the middleware editor.
+- `settings.stripIdentityHeaders` adds request header names no client may assert
+  to the built-in list. Editable under Settings, Response headers.
+- Sign-out for per-host SSO at `/__gpm/oidc/logout`, with logout at the provider
+  when it publishes an end-session endpoint and answers within 2 seconds; else
+  gpm shows its own signed-out page.
+- Config warnings for an admin login in which a listed provider does not resolve
+  or nobody could sign in, for stored addresses that new writes refuse, for an
+  `oidc` gate whose `roleMapping` maps nobody, and for `clientCertRoles` keys that
+  can match no certificate.
+- Stored certificate text in the admin UI (a client CA's certificate and inline
+  CRL, a certificate's CA bundle, the same text in the wizard's Review and in
+  History diffs) is hidden until asked for with **Show**. This is display only:
+  the API still returns it to every client that may read the object.
 - Admin front door: `settings.adminEdge.accessListsMode` (`all`, the default,
   or `any`) composes the panel's access lists exactly as on a proxy host, so
   the panel can carry two allow-lists and admit a client either one allows.
@@ -272,6 +303,34 @@ All notable changes to go-proxy-manager are documented here. The format follows
   link-local address (every DNS-01 challenge fails).
 
 ### Security
+
+- While local sign-in is off, no write can create a state in which no listed
+  identity provider can sign anyone in (missing, not `oidc`, no role from
+  `roleMapping`, or no `externalBaseURL`).
+- A signed-in client can no longer remove the identity headers set by an inline
+  `auth` gate on a location (`auth-request` or `forward-auth`, also on hosts
+  derived from a discovery template or profile) by naming them in `Connection`.
+  Affects v1.0.0 to v2.9.6; a gate attached as a middleware or on the host is not
+  affected.
+- The ACME CA client and the Cloudflare and RFC 2136 solvers refuse link-local
+  destinations at connect time.
+- All link-local checks recognise IPv4 addresses embedded in IPv6 (IPv4-mapped,
+  IPv4-compatible, IPv4-translated, NAT64, 6to4). Access-list sources also refuse
+  destinations that embed a private or loopback address, and feed entries in a
+  translation prefix.
+- Validation, transport and log messages no longer repeat user info, path or
+  query of a configured URL, including OIDC issuer errors.
+- Access-list sources refuse `0.0.0.0/8` and `240.0.0.0/4`, as destination and as
+  feed entry. Under `64:ff9b:1::/48` an address is refused when any prefix-length
+  reading of it is not allowed; `64:ff9b:1::/96` keeps working.
+- Webhook, notification and service URLs shown to readers without admin rights no
+  longer reveal part of a password that contains an unescaped `/`.
+- The access log no longer misses requests whose client disconnects during the
+  response.
+- The underscore spelling of `X-Client-Cert-SAN` is no longer passed on from
+  untrusted peers.
+- An access list with geo rules exempts nobody from a rate limit or path block
+  while no GeoIP database is loaded.
 
 The open items of the 2026-10-18 review (issues #49, #50, #51), all shipped:
 
@@ -624,6 +683,26 @@ vulnerability:
 
 ### Changed
 
+- `PUT /api/settings` refuses unknown keys with `400` naming each path, where it
+  used to drop them.
+- Upstream hosts, redirect targets, DNS sync targets and ACME contacts are
+  checked by syntax when a write adds them; a stored value that fails the check
+  keeps working and is a config warning. A new host name is ASCII: an
+  internationalised one is written in its `xn--` form. The admin UI shows the
+  complaint on the field before the save.
+- `POST /api/{plural}/_parse` reports invalid domains and addresses.
+- On a config that already has a broken settings reference, an object write or a
+  settings write is accepted unless it adds another one.
+- Writes refuse a `localhost` DNS solver URL without `allowInsecureLocal`, and
+  user info in an acme-dns `baseURL`. Stored ones still work but are deprecated.
+- The bouncer's "verdict unavailable" log line for an `http` hook no longer
+  includes the lookup URL.
+- The `upstream error` log line names the path without the upstream's base path
+  (`upstream.path`), and the "composed upstream path escaped" line no longer
+  names the request path.
+- Ten more identity headers are removed from client requests on every proxy host.
+- A refused revert or restore stays on screen in the admin UI with the reason and
+  what to do, instead of in a toast that disappears.
 - Dependencies are vendored: `vendor/` is committed and the image, CI and
   local builds compile from it (`-mod=vendor`), so a build needs no module
   download and uses exactly the reviewed sources. CI fails when `vendor/` is
@@ -773,6 +852,26 @@ vulnerability:
 
 ### Fixed
 
+- A request whose response was cut short after the headers now leaves an
+  access-log entry, an analytics event and a request count.
+- A config write, revert or restore runs to its end once it has started, also
+  when the client disconnects. One that is refused or fails puts the files, the
+  git index and the permissions back as they were, does not bring back a rotated
+  API token, and leaves no git lock to block the next write. This does not cover
+  a crash of gpm itself in the middle of a revert or restore. A successful revert
+  or restore no longer makes files or directories readable to more users.
+- A git lock left in the config repository by a crash no longer blocks config
+  writes: gpm removes it at startup, or before a write once it is 90 seconds old.
+- Deleting an object whose file holds another object is refused with `409` instead
+  of removing that other object.
+- Access-list sources can be fetched through NAT64 with the prefix
+  `64:ff9b::/96`: the destination is judged by the IPv4 address it embeds.
+- A DNS solver URL with no host is treated as gpm's own host and needs
+  `allowInsecureLocal`.
+- A location-only gate whose provider is missing or of another type answers `503`
+  on its own paths instead of passing them to the upstream.
+- Saving a client CA in the admin UI no longer trims or rewrites the line ends of
+  a certificate or CRL that was not edited.
 - API Tokens form: an **All reads** switch grants `*:read`. The form could not
   produce that scope, and ticking every read box does not add up to it, so a
   token made in the UI could read the access log, analytics, health, history
