@@ -305,9 +305,9 @@ func TestUpstreamErrorLogClipsPath(t *testing.T) {
 	}
 }
 
-// The line logged for a composed path outside the upstream base path carries
-// the path clipped like every other log line.
-func TestConfinedPathLogClipsPath(t *testing.T) {
+// The line logged for a composed path outside the upstream base path does not
+// name the path: nothing there knows what of it may be logged.
+func TestConfinedPathLogOmitsPath(t *testing.T) {
 	logs := captureLog(t)
 	if got := confineUpstreamPath("/base", "/other/"+strings.Repeat("a", 100000)); got != "/base/" {
 		t.Fatalf("confined path = %q, want /base/", got[:min(len(got), 32)])
@@ -315,8 +315,8 @@ func TestConfinedPathLogClipsPath(t *testing.T) {
 	if !strings.Contains(logs.String(), "escaped the upstream base path") {
 		t.Fatalf("no confinement line: %.200s", logs.String())
 	}
-	if n := logs.Len(); n > 4096 {
-		t.Fatalf("confinement line is %d bytes, want it bounded", n)
+	if out := logs.String(); strings.Contains(out, "/other") || strings.Contains(out, `"path"`) {
+		t.Fatalf("confinement line names the path: %.200s", out)
 	}
 }
 

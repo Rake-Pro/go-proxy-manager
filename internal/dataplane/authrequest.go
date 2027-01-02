@@ -49,7 +49,7 @@ type authRequestProxy struct {
 func compileAuthRequest(spec model.AuthRequestSpec) (*authRequestProxy, error) {
 	base, err := url.Parse(spec.OutpostURL)
 	if err != nil {
-		return nil, fmt.Errorf("parse outpostURL: %w", err)
+		return nil, fmt.Errorf("parse outpostURL: %w", model.RedactURLError(err))
 	}
 	prefix := outpostPrefix(spec)
 	authPath := spec.AuthPath
@@ -96,7 +96,7 @@ func compileAuthRequest(spec model.AuthRequestSpec) (*authRequestProxy, error) {
 			pr.Out.Header.Set("X-Original-URL", absoluteURL(pr.In))
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-			log.Warn().Str("path", logPath(r.URL.Path)).Err(err).Msg("auth outpost proxy error")
+			log.Warn().Str("path", requestLogPath(r)).Err(err).Msg("auth outpost proxy error")
 			w.WriteHeader(http.StatusBadGateway)
 		},
 	}
@@ -155,7 +155,7 @@ func (p *authRequestProxy) handler(clientIP func(*http.Request) net.IP, allowNet
 
 		resp, err := p.authenticate(r)
 		if err != nil {
-			log.Warn().Str("host", hostName).Err(err).Msg("auth subrequest failed")
+			log.Warn().Str("host", hostName).Err(model.RedactURLError(err)).Msg("auth subrequest failed")
 			refuse(w, r, http.StatusBadGateway, ep, hostName, "authentication backend unavailable")
 			return
 		}

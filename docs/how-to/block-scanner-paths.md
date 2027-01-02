@@ -74,7 +74,7 @@ Answer the probes every public host receives (`/.env`, `/wp-login.php`, `/.git/c
      allowFrom: [192.0.2.0/24, "@office"]
    ```
 
-   `@office` exempts a client only when the first rule of the `office` list that matches it is an allow rule without `paths`, and a `disabled` list exempts nobody.
+   `@office` exempts a client only when the first rule of the `office` list that matches it is an allow rule without `paths`, and a `disabled` list exempts nobody. Nor does a list with `geo` rules while no GeoIP database is loaded.
 
 ## Verify
 

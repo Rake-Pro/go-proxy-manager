@@ -9,12 +9,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 	"unicode"
+
+	"github.com/rs/zerolog/log"
 )
 
 // ErrPathNotInCommit is returned by RestorePath when the requested path does not
@@ -29,6 +33,9 @@ func execEnv() []string {
 	return append(os.Environ(),
 		"GIT_CONFIG_NOSYSTEM=1",
 		"GIT_TERMINAL_PROMPT=0",
+		// A read (status) must not take index.lock to refresh the index: a read
+		// may be cancelled at any time and would leave the lock behind.
+		"GIT_OPTIONAL_LOCKS=0",
 		// Stable English messages: error classification (e.g. RestorePath's
 		// pathspec-miss mapping) matches on git's output text.
 		"LC_ALL=C",
@@ -108,6 +115,16 @@ type GitRepo interface {
 	// separator so an untrusted value can never be read as a git option. Returns
 	// ErrPathNotInCommit when the path does not exist in treeish.
 	RestorePath(ctx context.Context, treeish, rel string) error
+	// ResetIndex makes the index match HEAD and leaves the working tree alone,
+	// undoing the staging of a commit that failed.
+	ResetIndex(ctx context.Context) error
+	// HasCommit returns an error when treeish names no commit in the repo.
+	HasCommit(ctx context.Context, treeish string) error
+	// ClearLocks makes sure no lock file blocks the next write. It waits a
+	// moment for one that is in use and removes one that is stale; with leftover
+	// set (startup) whatever is still there after the wait is stale. It returns
+	// ErrRepoBusy when a lock remains. The caller holds the store's write lock.
+	ClearLocks(ctx context.Context, leftover bool) error
 	// IsClean reports whether the working tree has no uncommitted changes.
 	IsClean(ctx context.Context) (bool, error)
 	// FetchRemote updates the remote-tracking refs from the configured remote.
@@ -123,10 +140,33 @@ type GitRepo interface {
 	MergeFFOnly(ctx context.Context) error
 }
 
+// ErrRepoBusy is returned when another process holds a lock in the config repo.
+// Nothing was changed; the same write works once that process is done.
+var ErrRepoBusy = errors.New("the config repository is locked by another git process; retry in a moment")
+
+const (
+	// gitStepTimeout bounds one local git command, read or write. Inside a write
+	// they run on a context no request can cancel and under the store's lock, so
+	// this is what ends one that hangs.
+	gitStepTimeout = 60 * time.Second
+	// gitKillDelay is how long a git told to stop gets to remove its lock files
+	// before it is killed.
+	gitKillDelay = 5 * time.Second
+	// gitLockWait is how long a write waits for a lock another process holds.
+	gitLockWait = 5 * time.Second
+	// gitStaleLockAge is the age from which a lock is a leftover. It is longer
+	// than any git command of gpm can run (gitStepTimeout + gitKillDelay).
+	gitStaleLockAge = 90 * time.Second
+)
+
 // execGit shells out to the system git binary. Real git semantics, zero added
 // Go dependency; behind GitRepo so it stays swappable.
 type execGit struct {
 	dir string
+
+	stepTimeout, lockWait, staleLockAge time.Duration
+	// onStart, when set (tests), is called with every git process just started.
+	onStart func(args []string, p *os.Process)
 
 	// fetchMu serializes FetchRemote, which its caller deliberately runs without
 	// the config-store lock (a network round trip must not block config reads).
@@ -136,25 +176,179 @@ type execGit struct {
 }
 
 // NewExecGit returns a GitRepo backed by the git binary operating on dir.
-func NewExecGit(dir string) GitRepo { return &execGit{dir: dir} }
+func NewExecGit(dir string) GitRepo {
+	return &execGit{dir: dir, stepTimeout: gitStepTimeout, lockWait: gitLockWait, staleLockAge: gitStaleLockAge}
+}
 
-func (g *execGit) run(ctx context.Context, env []string, args ...string) (string, error) {
-	// Fixed argv (no shell): literal git binary, repo dir from server config,
-	// args are internal literals from the GitRepo methods.
-	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", g.dir}, args...)...) //noaikido
+// command prepares a git invocation. Fixed argv (no shell): literal git binary,
+// repo dir from server config, args are internal literals from the GitRepo
+// methods. A cancelled one is asked to stop first, so git removes its lock
+// files, and killed only if it does not.
+func (g *execGit) command(ctx context.Context, args ...string) *exec.Cmd {
+	// Housekeeping runs inside the command that triggers it, never detached: no
+	// git process of gpm outlives its command, which is what lets a lock found
+	// between two commands be judged (see ClearLocks).
+	argv := append([]string{"-C", g.dir, "-c", "gc.autoDetach=false", "-c", "maintenance.autoDetach=false"}, args...)
+	cmd := exec.CommandContext(ctx, "git", argv...) //noaikido
 	// Every call runs under execEnv, so no git invocation reads the system
 	// config or prompts.
-	if env == nil {
-		env = execEnv()
+	cmd.Env = execEnv()
+	cmd.WaitDelay = gitKillDelay
+	ownProcessGroup(cmd)
+	return cmd
+}
+
+// wait starts cmd and waits for it. A git that did not end by itself has the
+// processes it started ended too.
+func (g *execGit) wait(cmd *exec.Cmd, args []string) error {
+	if err := cmd.Start(); err != nil {
+		return err
 	}
-	cmd.Env = env
+	if g.onStart != nil {
+		g.onStart(args, cmd.Process)
+	}
+	err := cmd.Wait()
+	if !endedByItself(err) {
+		killProcessGroup(cmd)
+	}
+	return err
+}
+
+// endedByItself reports whether a git command ran to its own exit, successful
+// or not, rather than being stopped or killed from outside.
+func endedByItself(err error) bool {
+	var exit *exec.ExitError
+	return err == nil || errors.As(err, &exit) && exit.Exited()
+}
+
+// bounded gives ctx the time limit of one git command, unless it already has a
+// deadline (a pull, a command of mutate).
+func (g *execGit) bounded(ctx context.Context) (context.Context, context.CancelFunc) {
+	if _, ok := ctx.Deadline(); ok {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, g.stepTimeout)
+}
+
+func (g *execGit) run(ctx context.Context, env []string, args ...string) (string, error) {
+	ctx, cancel := g.bounded(ctx)
+	defer cancel()
+	cmd := g.command(ctx, args...)
+	if env != nil {
+		cmd.Env = env
+	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
+	if err := g.wait(cmd, args); err != nil {
 		return "", fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
 	}
 	return strings.TrimSpace(stdout.String()), nil
+}
+
+// mutate runs a git command that takes a lock in the repository. Callers hold
+// the store's write lock, so no two of them overlap. When git is killed (its
+// timeout, the out-of-memory killer) it leaves its locks behind. There was no
+// lock when it started, and it and its children are gone, so what is there now
+// was theirs and is removed.
+func (g *execGit) mutate(ctx context.Context, env []string, args ...string) (string, error) {
+	if err := g.ClearLocks(ctx, false); err != nil {
+		return "", err
+	}
+	ctx, cancel := context.WithTimeout(ctx, g.stepTimeout)
+	defer cancel()
+	out, err := g.run(ctx, env, args...)
+	if !endedByItself(err) {
+		for _, l := range g.locks() {
+			g.removeLock(l, "a git command of gpm was killed and left it")
+		}
+	}
+	return out, err
+}
+
+type lockFile struct {
+	path string
+	age  time.Duration
+}
+
+// locks lists the lock files that the commands of a config write can leave:
+// the index, HEAD and the other files directly in .git, the local branches, and
+// the one that would switch housekeeping off for good. Those a FetchRemote takes
+// (remote-tracking refs, shallow.lock) are never looked at, because it runs
+// without the store's write lock.
+func (g *execGit) locks() []lockFile {
+	gitDir := filepath.Join(g.dir, ".git")
+	paths := []string{filepath.Join(gitDir, "objects", "maintenance.lock")}
+	entries, _ := os.ReadDir(gitDir) // no .git: no locks
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".lock") && e.Name() != "shallow.lock" {
+			paths = append(paths, filepath.Join(gitDir, e.Name()))
+		}
+	}
+	_ = filepath.WalkDir(filepath.Join(gitDir, "refs", "heads"), func(path string, d fs.DirEntry, err error) error {
+		if err == nil && !d.IsDir() && strings.HasSuffix(path, ".lock") {
+			paths = append(paths, path)
+		}
+		return nil
+	})
+	var out []lockFile
+	for _, p := range paths {
+		if fi, err := os.Lstat(p); err == nil {
+			// Abs: a clock that was set back must not make a leftover look new for
+			// ever.
+			out = append(out, lockFile{p, time.Since(fi.ModTime()).Abs()})
+		}
+	}
+	return out
+}
+
+func (g *execGit) removeLock(l lockFile, why string) {
+	if err := os.Remove(l.path); err != nil && !os.IsNotExist(err) {
+		log.Error().Err(err).Str("path", l.path).Msg("config store: could not remove a stale git lock")
+		return
+	}
+	log.Warn().Str("path", l.path).Dur("age", l.age).Msg("config store: removed a stale git lock: " + why)
+}
+
+// ClearLocks implements GitRepo. A crash (power loss, a killed container) can
+// leave a lock no process will ever remove, and git then refuses every write
+// until someone deletes it by hand. Why removing one is safe:
+//
+//   - It is not gpm's. The caller holds the store's write lock, every git
+//     command of gpm that takes one of these locks runs under it and has been
+//     waited for, and none leaves a process behind (see command and wait).
+//   - It is not another gpm's: a git command of gpm ends within gitStepTimeout
+//     plus gitKillDelay, and only an older lock is removed. At startup the
+//     previous process and its children are gone, so only the wait applies.
+//   - That leaves an operator's own git command in the config directory that has
+//     held the lock for that long, in practice "git commit -a" with its editor
+//     open. Taking its lock costs no data: files, objects and refs are untouched,
+//     the command reports that it could not write the index, and the next write
+//     of gpm rebuilds the index with "git add -A".
+func (g *execGit) ClearLocks(ctx context.Context, leftover bool) error {
+	deadline := time.Now().Add(g.lockWait)
+	for {
+		busy := ""
+		expired := !time.Now().Before(deadline)
+		for _, l := range g.locks() {
+			if l.age >= g.staleLockAge || leftover && expired {
+				g.removeLock(l, "no git command of gpm is running")
+			} else {
+				busy = l.path
+			}
+		}
+		if busy == "" {
+			return nil
+		}
+		if expired {
+			return fmt.Errorf("%w (%s)", ErrRepoBusy, busy)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
 }
 
 func (g *execGit) EnsureRepo(ctx context.Context) error {
@@ -172,7 +366,7 @@ func (g *execGit) EnsureRepo(ctx context.Context) error {
 }
 
 func (g *execGit) CommitAll(ctx context.Context, message string, author Author) (string, error) {
-	if _, err := g.run(ctx, nil, "add", "-A"); err != nil {
+	if _, err := g.mutate(ctx, nil, "add", "-A"); err != nil {
 		return "", err
 	}
 	clean, err := g.IsClean(ctx)
@@ -188,7 +382,7 @@ func (g *execGit) CommitAll(ctx context.Context, message string, author Author) 
 		"GIT_AUTHOR_NAME="+a.Name, "GIT_AUTHOR_EMAIL="+a.Email,
 		"GIT_COMMITTER_NAME="+a.Name, "GIT_COMMITTER_EMAIL="+a.Email,
 	)
-	if _, err := g.run(ctx, env, "commit", "-q", "-m", message); err != nil {
+	if _, err := g.mutate(ctx, env, "commit", "-q", "-m", message); err != nil {
 		return "", err
 	}
 	return g.Head(ctx)
@@ -242,13 +436,14 @@ func (g *execGit) Diff(ctx context.Context, from, to string) (string, error) {
 	}
 	// Not run(): a patch keeps its final newline (a trimmed one is not a valid
 	// patch), and stdout is capped rather than buffered whole.
-	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", g.dir}, args...)...) //noaikido
-	cmd.Env = execEnv()
+	ctx, cancel := g.bounded(ctx)
+	defer cancel()
+	cmd := g.command(ctx, args...)
 	var stderr bytes.Buffer
 	out := &cappedBuffer{max: MaxDiffBytes}
 	cmd.Stdout = out
 	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
+	if err := g.wait(cmd, args); err != nil {
 		return "", fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
 	}
 	return out.buf.String(), nil
@@ -287,7 +482,7 @@ func (g *execGit) Head(ctx context.Context) (string, error) {
 func (g *execGit) RestoreTree(ctx context.Context, treeish string) error {
 	// read-tree --reset -u sets the index AND working tree to match treeish,
 	// removing tracked files that are not in it. No commit is made.
-	if _, err := g.run(ctx, nil, "read-tree", "--reset", "-u", treeish); err != nil {
+	if _, err := g.mutate(ctx, nil, "read-tree", "--reset", "-u", treeish); err != nil {
 		return err
 	}
 	// read-tree leaves UNTRACKED files in place. A refused Restore writes the
@@ -296,7 +491,7 @@ func (g *execGit) RestoreTree(ctx context.Context, treeish string) error {
 	// be picked up by the next disk load - e.g. a plaintext secret the restore was
 	// refused for. clean -fd purges them so the working tree exactly matches
 	// treeish (the hard-reset semantics this method promises).
-	if _, err := g.run(ctx, nil, "clean", "-fd"); err != nil {
+	if _, err := g.mutate(ctx, nil, "clean", "-fd"); err != nil {
 		return err
 	}
 	return nil
@@ -307,7 +502,7 @@ func (g *execGit) RestorePath(ctx context.Context, treeish, rel string) error {
 	// the "--" separator makes rel a pathspec, never an option. If rel is not in
 	// the commit, git fails with a "did not match" pathspec error, which we map to
 	// the ErrPathNotInCommit sentinel so a scoped revert reports it cleanly.
-	if _, err := g.run(ctx, execEnv(), "checkout", treeish, "--", rel); err != nil {
+	if _, err := g.mutate(ctx, nil, "checkout", treeish, "--", rel); err != nil {
 		if strings.Contains(err.Error(), "did not match") ||
 			strings.Contains(err.Error(), "does not exist") {
 			return fmt.Errorf("%q at %s: %w", rel, treeish, ErrPathNotInCommit)
@@ -315,6 +510,16 @@ func (g *execGit) RestorePath(ctx context.Context, treeish, rel string) error {
 		return err
 	}
 	return nil
+}
+
+func (g *execGit) ResetIndex(ctx context.Context) error {
+	_, err := g.mutate(ctx, nil, "reset", "-q")
+	return err
+}
+
+func (g *execGit) HasCommit(ctx context.Context, treeish string) error {
+	_, err := g.run(ctx, nil, "rev-parse", "-q", "--verify", treeish+"^{commit}")
+	return err
 }
 
 func (g *execGit) IsClean(ctx context.Context) (bool, error) {
@@ -334,18 +539,21 @@ func (g *execGit) FetchRemote(ctx context.Context) (bool, error) {
 		}
 		g.hasRemote = true
 	}
+	// No housekeeping: it would lock local branches, and this runs without the
+	// store's write lock. The fast-forward that follows does it.
+	//
 	// execEnv() is what keeps GIT_TERMINAL_PROMPT=0 in force: without it a remote
 	// that asks for credentials blocks this git process on a terminal prompt that
 	// nothing will ever answer, and the caller's ctx deadline is the only thing
 	// left to stop it.
-	if _, err := g.run(ctx, execEnv(), "fetch", "-q"); err != nil {
+	if _, err := g.run(ctx, nil, "-c", "gc.auto=0", "-c", "maintenance.auto=false", "fetch", "-q"); err != nil {
 		return true, err
 	}
 	return true, nil
 }
 
 func (g *execGit) MergeFFOnly(ctx context.Context) error {
-	if _, err := g.run(ctx, execEnv(), "merge", "--ff-only", "-q", "@{u}"); err != nil {
+	if _, err := g.mutate(ctx, nil, "merge", "--ff-only", "-q", "@{u}"); err != nil {
 		return fmt.Errorf("config repo diverged from remote (refusing to auto-merge or discard): %w", err)
 	}
 	return nil

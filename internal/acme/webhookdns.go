@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/Rake-Pro/go-proxy-manager/internal/model"
+	"github.com/Rake-Pro/go-proxy-manager/internal/netguard"
 	"github.com/rs/zerolog/log"
 )
 
@@ -72,8 +73,8 @@ func NewWebhookDNSSolver(cfg WebhookDNSConfig) (*WebhookDNSSolver, error) {
 	if u.User != nil {
 		return nil, errors.New("webhook: url: must not contain user info (user:password@); it is never sent, put the credential in token")
 	}
-	if u.Scheme == "http" && !isLoopbackHost(u.Hostname()) {
-		log.Warn().Str("host", u.Host).Msg("webhook dns: url is plain http; the bearer token is sent unencrypted, use an https URL")
+	if u.Scheme == "http" && !netguard.IsLocalHost(u.Hostname()) {
+		log.Warn().Str("host", shownHost(raw)).Msg("webhook dns: url is plain http; the bearer token is sent unencrypted, use an https URL")
 	}
 	token := strings.TrimSpace(cfg.Token)
 	if token == "" {
@@ -116,4 +117,13 @@ func (s *WebhookDNSSolver) call(ctx context.Context, action, name, value string)
 		return fmt.Errorf("%s %s: %w", action, fqdn, err)
 	}
 	return nil
+}
+
+// shownHost is the host of a solver URL for a log line, or a fixed text when it
+// is not certain to be one (model.URLHost).
+func shownHost(raw string) string {
+	if host, ok := model.URLHost(raw); ok {
+		return host
+	}
+	return "(redacted)"
 }

@@ -377,14 +377,11 @@ func (a *Authenticator) oidcClient(ctx context.Context, idpName string) (*oidc.C
 	if !ok || !listed {
 		return nil, nil, fmt.Errorf("identity provider %q not found", idpName)
 	}
-	if idp.Type != model.IdPTypeOIDC || idp.OIDC == nil {
-		return nil, nil, fmt.Errorf("identity provider %q is not OIDC", idpName)
+	if err := idp.AdminLoginClientError(base); err != nil {
+		return nil, nil, err
 	}
 	if client != nil {
 		return client, &idp, nil
-	}
-	if base == "" {
-		return nil, nil, fmt.Errorf("externalBaseURL must be configured for OIDC login")
 	}
 	secret, err := idp.OIDC.ClientSecret.Resolve()
 	if err != nil {

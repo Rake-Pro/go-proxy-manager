@@ -11,8 +11,9 @@ has its own reference page; the complete example at the end shows them together.
 | Admin authentication | `adminAuth.*` | [Admin authentication](admin-auth.md) |
 | Trusted proxies | `trustedProxies` | [Trusted proxies](trusted-proxies.md) |
 | Client limits | `clientLimits.*` | [Client limits](client-limits.md) |
+| Request limits | `requestLimits.*` | [Request limits](request-limits.md) |
 | TLS | `tls.minVersion` | [TLS](tls.md) |
-| Security headers | `securityHeaders`, `stripResponseHeaders` | [Security headers](security-headers.md) |
+| Security headers | `securityHeaders`, `stripResponseHeaders`, `stripIdentityHeaders` | [Security headers](security-headers.md) |
 | Path block list | `pathBlock` | [Path block list](path-block.md) |
 | Error pages | `errorPages` | [Error pages](error-pages.md) |
 | Maintenance | `maintenance` | [Maintenance mode](maintenance.md) |
@@ -26,6 +27,18 @@ has its own reference page; the complete example at the end shows them together.
 | Notifications | `notifications` | [Notifications](notifications.md) |
 | PROXY protocol | `proxyProtocol` | [PROXY protocol](proxy-protocol.md) |
 | Saved filters | `savedFilters` | [Saved filters](saved-filters.md) |
+
+## Writing settings through the API
+
+`PUT /api/settings` replaces the whole object: read it with `GET`, change what
+you need and send everything back.
+
+| Case | Answer |
+|---|---|
+| A key gpm does not know, at any depth | `400` naming it by path, for example `ingressDiscovery.template.auth: unknown field`. Nothing is written. |
+| Several unknown keys | One `400` naming the first ten |
+| A key left out | The setting returns to its default |
+| An unknown key in `settings.yaml` itself (a hand edit, a newer gpm) | Loaded without it, with a config warning ([Unknown keys](../../../concepts/config-model.md#unknown-keys)) |
 
 ## Complete example
 
@@ -45,6 +58,8 @@ pathBlock:                          # off until set; covers every proxy host exc
   globs: ["/server-status"]
 clientLimits:
   maxInFlight: 256                  # requests in progress per client address; absent = no limit
+requestLimits:
+  maxTargetBytes: 8192              # longest path plus query string; absent = header limit only
 webhooks:
   - name: ci
     url: https://hooks.example.com/gpm

@@ -13,6 +13,9 @@ individual hosts in with `dns.lanDirect` / `dns.publicCname`.
   The API session must be allowed to write configuration: a `403` means the
   session is read-only or the instance lacks `webserver.api.app_sudo`, and is
   surfaced verbatim in the sync status.
+- **HTTPS to the Pi-hole**: over a plain `http://` URL the application password
+  crosses the network unencrypted. Use `https://` and
+  [pin the Pi-hole's self-signed certificate](pihole-certificate-pin.md).
 - **Cloudflare**: an existing `dns-providers` entry whose `config.apiToken` has
   `Zone:DNS:Edit` on the target zone. The same token the ACME solver uses is fine.
 
@@ -100,6 +103,7 @@ plan up to 5 seconds old.
 |---|---|---|
 | `skipped > 0` | A name a host wants is held by a record gpm does not own | Resolve it by hand; gpm never shadows or replaces a foreign record |
 | Pi-hole answers `403` | The API session is read-only, or the instance lacks `webserver.api.app_sudo` | Fix it on the Pi-hole side; retrying will not help |
+| Pi-hole `error` contains `tls: failed to verify certificate` | The Pi-hole's certificate is self-signed and not pinned, or not the pinned one | [Pin the certificate](pihole-certificate-pin.md) |
 | `409 Conflict` from `/reconcile` or `/plan` | A reconcile is already in flight; the endpoint never queues | Retry once it finishes |
 | A record gpm published disappeared | The host was disabled, which withdraws its DNS | Re-enable the host; created records are recreated, adopted ones were released |
 | A record was deleted after a revert | The revert restored an ownership claim reality had moved past | Run `/api/dns-sync/plan` before letting a reconcile proceed after any revert |

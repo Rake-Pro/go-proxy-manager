@@ -151,6 +151,10 @@
     "text": "inherit (the default) applies the fleet path block list from Settings to this host. off removes only the fleet list from this host, for an application that serves those paths on purpose; a path-block middleware attached to the host or a location still applies.",
     "doc": "reference/config/proxy-host.md#proxy-host-path-block"
   },
+  "proxyHost.accessLog.redactPaths": {
+    "text": "Path prefixes whose remainder is replaced before the path is stored or logged anywhere: the access log, the log lines and the analytics events. A prefix matches whole path segments, without regard to letter case, against the decoded path the client sent. Write it as the client sends it, not as a rewrite changes it. At most 64 entries. On a host that discovery manages, set it on the discovery template or profile instead: an edit here is rebuilt away.",
+    "doc": "reference/config/proxy-host.md#proxy-host-access-log-redact-paths"
+  },
   "proxyHost.trustedProxies.mode": {
     "text": "Whether this host inherits the fleet trusted-proxy list, trusts nobody, or replaces it with its own. A custom list replaces the fleet list, it never extends it.",
     "doc": "reference/config/proxy-host.md#proxy-host-trusted-proxies"
@@ -338,6 +342,10 @@
   "streamHost.accessLists": {
     "text": "IP and geo lists evaluated on the client address before any upstream is dialled. A list with basic-auth users cannot be used on a raw stream.",
     "doc": "reference/config/stream-host.md#stream-host-access-lists"
+  },
+  "streamHost.maxConns": {
+    "text": "Caps the open TCP connections to this stream from all clients together, so one busy stream cannot use up the instance's file descriptors. A connection over the cap is closed at once.",
+    "doc": "reference/config/stream-host.md#stream-host-max-conns"
   },
   "parkedHost.domains": {
     "text": "The domain names this host reserves. They answer, but nothing is proxied.",
@@ -699,6 +707,14 @@
     "text": "Request paths this trigger covers. Leave empty to match any path.",
     "doc": "reference/config/middleware.md"
   },
+  "middleware.guard.triggers.pathMatch": {
+    "text": "How the paths above are compared with the decoded request path. The prefix match stops at a / boundary, so /admin never covers /administrator.",
+    "doc": "reference/config/middleware.md#middleware-guard-triggers-path-match"
+  },
+  "middleware.guard.triggers.caseInsensitive": {
+    "text": "For an upstream that routes /Admin and /admin to the same page; without it such an upstream can be reached around the trigger. It does not affect Query equals.",
+    "doc": "reference/config/middleware.md#middleware-guard-triggers-case-insensitive"
+  },
   "middleware.guard.triggers.methods": {
     "text": "HTTP methods this trigger covers. Leave empty to match any method.",
     "doc": "reference/config/middleware.md"
@@ -1019,6 +1035,10 @@
     "text": "Fleet-default header names removed from proxied upstream responses. Only what the upstream sent is touched, never a header gpm adds.",
     "doc": "reference/config/settings/security-headers.md#strip-response-headers-section"
   },
+  "settings.stripIdentityHeaders": {
+    "text": "At most 64 names, removed from every client request before any gate runs, the spelling with _ in place of - included. The one exception is a peer in the trustedProxies of the host's forward-auth provider.",
+    "doc": "reference/config/settings/security-headers.md#settings-strip-identity-headers"
+  },
   "settings.pathBlock.extensions": {
     "text": "File extensions with the leading dot (.php, .env, .tar.gz), blocked on every proxy host that has not turned the fleet list off. One matches when ANY path segment ends with it, not only the last, so /a.php/extra is blocked too, and a segment that is the extension alone (/.env) matches as well. Case-insensitive; at most 256 entries.",
     "doc": "reference/config/settings/path-block.md#settings-path-block-extensions"
@@ -1042,6 +1062,10 @@
   "settings.pathBlock.denyWith": {
     "text": "error-page (the default) renders the host's custom error page for the status when one exists; plain always writes the bare status text.",
     "doc": "reference/config/settings/path-block.md#settings-path-block-deny-with"
+  },
+  "settings.requestLimits.maxTargetBytes": {
+    "text": "Bounds how long a URL any client may send to the proxy listeners. 8192 is about what common web servers accept. The request line also counts against -max-header-bytes, so a value above that limit has no effect.",
+    "doc": "reference/config/settings/request-limits.md#settings-request-limits-max-target-bytes"
   },
   "settings.proxyProtocol.enabled": {
     "text": "Reads the real client address out of the HAProxy PROXY protocol header on the HTTP and TCP stream listeners, honoured only from the trusted peers below.",
@@ -1127,6 +1151,10 @@
     "text": "The Pi-hole base URL, absolute http or https, with no /api suffix.",
     "doc": "reference/config/settings/dns-sync.md#settings-dns-sync-pihole-url"
   },
+  "settings.dnsSync.pihole.tls.pinnedCertSHA256": {
+    "text": "One to four SHA-256 fingerprints of the certificate the Pi-hole serves, for its self-signed certificate. gpm sends the application password only when the certificate matches one of them, and checks nothing else: no chain, no name, no dates.",
+    "doc": "how-to/pihole-certificate-pin.md"
+  },
   "settings.dnsSync.pihole.appPassword": {
     "text": "The Pi-hole application password used to authenticate. Use an ${ENV:...} or ${FILE:...} placeholder so no secret is committed.",
     "doc": "reference/config/settings/dns-sync.md#settings-dns-sync-pihole-app-password"
@@ -1210,6 +1238,10 @@
   "settings.ingressDiscovery.template.pathBlock": {
     "text": "off keeps the fleet path block list away from every host this template or profile derives; inherit (the default) applies it. Set it here rather than on a derived host: a hand edit there is rebuilt away at the next reconcile.",
     "doc": "reference/config/settings/ingress-discovery.md#settings-ingress-discovery-template-path-block"
+  },
+  "settings.ingressDiscovery.template.accessLog.redactPaths": {
+    "text": "Path prefixes whose remainder is kept out of the access log, the log lines and the analytics events of every host this template or profile derives. At most 64 entries. Set it here rather than on a derived host: a hand edit there is rebuilt away at the next reconcile.",
+    "doc": "reference/config/settings/ingress-discovery.md#settings-ingress-discovery-template-access-log"
   },
   "settings.ingressDiscovery.template.trustedProxies": {
     "text": "The trusted proxies of every host this template or profile derives, in the three states of a proxy host's own. Trust nobody ([]) or a list: stamped onto every derived host, replacing the fleet list there, and the host is labelled <prefix>/trusted-proxies-by; a hand edit of a stamped value follows the template. Not set: discovery does not own the field. A value set by hand on a host is kept, a value the template stamped is removed along with the label, and a new host uses the fleet list in Settings.",
@@ -1341,6 +1373,10 @@
   },
   "settings.dockerDiscovery.template.pathBlock": {
     "text": "off keeps the fleet path block list away from every host this template or profile derives; inherit (the default) applies it. Set it here rather than on a derived host: a hand edit there is rebuilt away at the next reconcile.",
+    "doc": "reference/config/settings/docker-discovery.md#settings-docker-discovery-template"
+  },
+  "settings.dockerDiscovery.template.accessLog.redactPaths": {
+    "text": "Path prefixes whose remainder is kept out of the access log, the log lines and the analytics events of every host this template or profile derives. At most 64 entries. Set it here rather than on a derived host: a hand edit there is rebuilt away at the next reconcile.",
     "doc": "reference/config/settings/docker-discovery.md#settings-docker-discovery-template"
   },
   "settings.dockerDiscovery.template.trustedProxies": {

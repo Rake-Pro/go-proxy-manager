@@ -3,7 +3,6 @@ package api
 import (
 	"errors"
 	"net/http"
-	"net/url"
 
 	"github.com/Rake-Pro/go-proxy-manager/internal/model"
 	"github.com/Rake-Pro/go-proxy-manager/internal/notify"
@@ -99,11 +98,7 @@ func redactDeliveryURLs(v any, admin bool) any {
 	}
 	out := make([]webhook.Delivery, 0, len(ds))
 	for _, d := range ds {
-		if u, err := url.Parse(d.URL); err == nil && u.Host != "" {
-			d.URL = u.Scheme + "://" + u.Host + "/(redacted)"
-		} else if d.URL != "" {
-			d.URL = "(redacted)"
-		}
+		d.URL = redactTargetURL(d.URL)
 		out = append(out, d)
 	}
 	return out

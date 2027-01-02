@@ -155,7 +155,9 @@ line is refused (and with it the whole fetch) when it is a default route
 (`0.0.0.0/0`, `::/0`), a prefix broader than `/8` for IPv4 or `/32` for IPv6, or
 any network that overlaps a range a public monitoring feed never legitimately
 carries (loopback, link-local, RFC1918, ULA, CGNAT `100.64.0.0/10`, multicast,
-`192.0.0.0/24`, `198.18.0.0/15`, `64:ff9b::/96`). An IPv4-mapped entry
+`0.0.0.0/8`, `192.0.0.0/24`, `198.18.0.0/15`, `240.0.0.0/4`), a 6to4 network that covers one of them, or any
+network that overlaps a translation prefix (`::/96`, `::ffff:0:0:0/96`,
+`64:ff9b::/96`, `64:ff9b:1::/48`). An IPv4-mapped entry
 (`::ffff:192.0.2.0/120`) is judged as the IPv4 network it matches. Without this a single hijacked
 or fat-fingered `0.0.0.0/0` would pass every other check (valid CIDR, HTTP 200,
 under `maxEntries`) and a source rule with no `paths` would then allow the
@@ -185,7 +187,11 @@ refused fetch keeps it in the ledger. A set that matches nothing also stops a
 proxy is honoured** (`HTTP_PROXY`/`HTTPS_PROXY` are deliberately ignored on this
 client: through a proxy the address the guard inspects is the proxy, not the
 destination), and the dialer refuses the destination **post-DNS, at connect time**
-if it falls in any of the ranges above. Unlike DNS sync (whose whole point is a
+if it falls in any of the non-public ranges above. A NAT64, 6to4 or other
+translated destination is judged by the IPv4 address it embeds, so a gpm host
+behind NAT64 can fetch an IPv4-only feed when the translator uses the prefix
+`64:ff9b::/96` or `64:ff9b:1::/96`. Any other prefix inside `64:ff9b:1::/48` is
+ambiguous (its length does not show in the address) and is normally refused. Unlike DNS sync (whose whole point is a
 LAN Pi-hole), nothing legitimate here is internal, so a source cannot be aimed at
 `169.254.169.254` or an internal endpoint even via a rebinding resolver.
 

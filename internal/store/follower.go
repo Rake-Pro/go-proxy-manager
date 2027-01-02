@@ -53,6 +53,10 @@ func (s *Store) PullFFOnly(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	// Local from here on, and not to be stopped half way (see startWrite).
+	if ctx, err = s.startWrite(ctx); err != nil {
+		return false, err
+	}
 	if err := s.git.MergeFFOnly(ctx); err != nil {
 		return false, err
 	}

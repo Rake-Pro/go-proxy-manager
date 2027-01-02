@@ -119,6 +119,24 @@ func unknownFieldName(msg string) (string, bool) {
 	return name, true
 }
 
+// maxUnknownFields caps how many keys unknownFieldsError names.
+const maxUnknownFields = 10
+
+// unknownFieldsError words keys (dotted paths, see model.UnknownJSONKeys) the
+// way decodeError words a single unknown field; nil for none.
+func unknownFieldsError(keys []string) error {
+	switch n := len(keys); {
+	case n == 0:
+		return nil
+	case n == 1:
+		return fmt.Errorf("%s: unknown field", keys[0])
+	case n > maxUnknownFields:
+		return fmt.Errorf("%s and %d more: unknown fields", strings.Join(keys[:maxUnknownFields], ", "), n-maxUnknownFields)
+	default:
+		return fmt.Errorf("%s: unknown fields", strings.Join(keys, ", "))
+	}
+}
+
 // jsonTypeName describes a Go target type in JSON vocabulary.
 func jsonTypeName(t reflect.Type) string {
 	if t == nil {

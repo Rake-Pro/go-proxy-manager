@@ -528,6 +528,8 @@ components:
             Switch for the fleet path block list (settings.pathBlock). inherit
             (default, also when unset) applies it, off does not. A path-block
             middleware the host or a location references always applies.
+        accessLog:
+          $ref: '#/components/schemas/HostAccessLog'
         stripResponseHeaders:
           type: array
           items:
@@ -603,6 +605,30 @@ components:
       - domains
       - targetDomain
       description: Issues HTTP redirects for its domains.
+    HostAccessLog:
+      type: object
+      description: What the request records of one proxy host may contain. It does not switch access
+        logging on or off.
+      properties:
+        redactPaths:
+          type: array
+          maxItems: 64
+          items:
+            type: string
+            pattern: '^/'
+            maxLength: 256
+          description: >-
+            Path prefixes whose remainder is replaced by <redacted> before the
+            path is stored or logged anywhere (access log, log lines, analytics
+            events). A prefix matches on a segment boundary, without regard to
+            letter case, against the decoded and cleaned path the client sent.
+            Each must start with "/" and hold no "//", "." or ".." segment, no
+            trailing white space and none of ? # % \ ;. Below a location with
+            stripPrefix, an entry also matches behind the location's path. An
+            entry that names the target of a rewrite does not cover requests
+            refused before the rewrite. At most 64 entries, each at most 256
+            bytes. Unset redacts nothing.
+          example: [/api/webhook/]
     StreamHost:
       type: object
       properties:
@@ -645,6 +671,12 @@ components:
           description: TCP only. Open connections one client address (IPv6 by /56) may hold to this
             host; a connection over the cap is closed before the backend is dialled. 0 or unset means
             no cap.
+        maxConns:
+          type: integer
+          minimum: 0
+          description: TCP only (refused with protocol udp). Open connections to this host from all
+            clients together; a connection over the cap is closed before a TLS handshake or a backend
+            dial. 0 or unset means no cap.
         newSessionsPerMinute:
           type: integer
           minimum: 0
@@ -936,7 +968,14 @@ components:
             and subdomain, plus optional allowInsecureLocal ("true") to permit a
             loopback baseURL. allowInsecureLocal skips the address-literal checks
             at write time altogether; a link-local destination (the cloud
-            metadata range) is still refused when gpm connects. webhook takes
+            metadata range) is still refused when gpm connects. Without it a
+            write is refused when the acme-dns baseURL or the webhook url names
+            localhost or no host at all (http://:8080/ is gpm's own host), or is
+            an IPv6 literal that embeds a link-local address. User info
+            (user:password@) in either URL is refused. A stored provider with
+            such a URL loads and is listed in configWarnings; one without a host,
+            or with an embedded link-local address, fails every challenge.
+            webhook takes
             url and token (both required) and optional allowInsecureLocal ("true")
             to permit a loopback url. For every TXT record it sends POST url with
             Authorization Bearer token, Content-Type application/json and the body
@@ -1767,6 +1806,18 @@ components:
           properties: {}
           additionalProperties:
             type: string
+        pathMatch:
+          type: string
+          enum: [exact, trailing-slash, prefix]
+          description: >-
+            How paths are compared with the cleaned, decoded request path: exact
+            (default, also when unset), trailing-slash (the same, a trailing "/"
+            ignored on both sides) or prefix (the path or anything below it, on a
+            segment boundary). Needs paths, each starting with "/".
+        caseInsensitive:
+          type: boolean
+          description: Compare paths without regard to letter case. Default false. Needs paths, each
+            starting with "/". Does not affect queryEquals.
     GuardMiddleware:
       type: object
       properties:
@@ -2186,6 +2237,22 @@ components:
           description: Days before ACME expiry a certificate joins the daily cert.expiring digest.
             0 selects the default (14).
       description: Empty (default) sends nothing, matching every deployment before this feature.
+    PiholeTLS:
+      type: object
+      description: Trust configuration of an https Pi-hole url. Omitted when no pin is set; the
+        certificate is then verified against the system roots.
+      properties:
+        pinnedCertSHA256:
+          type: array
+          minItems: 1
+          maxItems: 4
+          items:
+            type: string
+            pattern: '^([0-9A-Fa-f]{64}|[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){31})$'
+          description: SHA-256 fingerprints of the certificate the Pi-hole serves, in the format of
+            UpstreamTLS.pinnedCertSHA256. The connection is accepted if and only if the presented
+            certificate matches one of them. Refused next to a url that is not https, also while the
+            backend is off; duplicates are refused.
     PiholeDNSSync:
       type: object
       properties:
@@ -2194,6 +2261,8 @@ components:
         url:
           type: string
           description: Pi-hole base URL, no /api suffix.
+        tls:
+          $ref: '#/components/schemas/PiholeTLS'
         appPassword:
           $ref: '#/components/schemas/Secret'
         apexTarget:
@@ -2285,6 +2354,8 @@ components:
             Stamped onto every derived host as its pathBlock (inherit | off).
             A hand edit on a managed host is reverted on the next reconcile, so
             set it here.
+        accessLog:
+          $ref: '#/components/schemas/HostAccessLog'
         stripResponseHeaders:
           type: array
           items:
@@ -2532,6 +2603,24 @@ components:
           $ref: '#/components/schemas/ProxyProtocolSettings'
         clientLimits:
           $ref: '#/components/schemas/ClientLimitsSettings'
+        requestLimits:
+          $ref: '#/components/schemas/RequestLimitsSettings'
+        stripIdentityHeaders:
+          type: array
+          maxItems: 64
+          items:
+            type: string
+          description: >-
+            Request header names no client may assert, added to the built-in
+            identity headers (Remote-User, X-Forwarded-User, ...) and removed on
+            every proxy host before any gate runs, unless the peer is in the
+            host's identityProvider.forwardAuth.trustedProxies. "_" counts as
+            "-". Empty (default) adds nothing. Refused: invalid header names,
+            duplicates, hop-by-hop headers, Host, Cookie, Authorization, Accept,
+            Accept-Encoding, Expect, Origin, Range, Proxy-Connection, Content-*,
+            If-*, Sec-*, X-Forwarded-For, X-Forwarded-Host, X-Forwarded-Proto,
+            X-Real-IP, X-CSRF-Token and X-Authentik-Csrf.
+          example: [X-App-User]
         trustedProxies:
           type: array
           items:
@@ -2691,6 +2780,19 @@ components:
               gpm-generated and proxied upstream responses; "generated-only" only
               responses gpm writes itself (never a proxied app); "proxied-only"
               only proxied upstream responses.
+    RequestLimitsSettings:
+      type: object
+      description: Bounds on a single request to the HTTP/HTTPS proxy listeners, whoever sends it.
+        Absent (default) adds none.
+      properties:
+        maxTargetBytes:
+          type: integer
+          minimum: 0
+          maximum: 1048576
+          description: Longest request target (path plus query string, as sent) accepted. A longer one
+            is answered with 414 before routing and every gate, and counted with the denial reason
+            uri-too-long. 0 (default) is off; otherwise 4096 to 1048576.
+          example: 8192
     ClientLimitsSettings:
       type: object
       description: 'Optional per-client limit on requests in progress at once on the
@@ -2913,8 +3015,9 @@ components:
           description: The decoded object, projected exactly as GET returns it.
         valid:
           type: boolean
-          description: Whether the object passes its own validation (references to other objects are
-            not checked; the save or a dry run does that).
+          description: Whether the object passes its own validation, including the domain and address
+            syntax a write may add (references to other objects are not checked; the save or a dry run
+            does that).
         error:
           type: string
           description: The validation message when valid is false; empty otherwise.
@@ -3189,7 +3292,10 @@ components:
             docs/operations/upgrading.md#rollback - and one entry per access-list deny rule whose
             source the data plane resolves to the empty set (never fetched successfully, expired
             under maxAge, over maxCoverage, or every stored entry refused by the entry guard), which
-            therefore denies no one. Absent when there is nothing to warn about.
+            therefore denies no one. Also listed - an admin login without local sign-in in which nobody
+            could sign in, or in which one listed provider does not resolve while another works; a stored address or DNS provider URL that new writes refuse; an oidc
+            gate whose provider's roleMapping gives no user a role; a clientCertRoles key that can match
+            no certificate. Absent when there is nothing to warn about.
     HealthListener:
       type: object
       properties:
@@ -3541,6 +3647,11 @@ components:
                   reasons of gpm_denials_total, for example path-block,
                   access-list, rate-limit, guard, connect). Omitted when nothing
                   refused it.
+              cutShort:
+                type: boolean
+                description: >-
+                  True when the response ended early, because the client left or
+                  the upstream broke off. Omitted otherwise.
             additionalProperties: true
           description: Newest first. Shape depends on internal/dataplane's access-log entry.
         capacity:
@@ -3568,7 +3679,8 @@ components:
   responses:
     BadRequest:
       description: Malformed request body, invalid object, or a validation error (e.g. a dangling reference,
-        a literal secret, an invalid name). Also the answer to a write other than PUT /api/{plural}/{name}
+        a literal secret, an invalid name, an upstream, target or contact that is not a hostname, an IP
+        address or a bare email address). Also the answer to a write other than PUT /api/{plural}/{name}
         that carries dryRun=1, true or an unrecognised value; nothing was written.
       content:
         application/json:
@@ -3593,8 +3705,8 @@ components:
           schema:
             $ref: '#/components/schemas/Error'
     Conflict:
-      description: Delete refused because another object still references this one, or a reconcile is
-        already in flight.
+      description: Delete refused because another object still references this one or because the
+        object's file holds another object, or a reconcile is already in flight.
       content:
         application/json:
           schema:
@@ -5646,7 +5758,19 @@ paths:
                 - $ref: '#/components/schemas/IdentityProvider'
                 - $ref: '#/components/schemas/DryRunResponse'
         '400':
-          $ref: '#/components/responses/BadRequest'
+          description: >-
+            Malformed or invalid object. Also, with adminAuth.ssoOnly true or
+            adminAuth.localLoginEnabled false, a write after which no provider in
+            adminAuth.providers could sign anyone in ("adminAuth.providers: names
+            identityProvider ...; ... nobody could sign in to the admin panel"),
+            dry run included. A provider counts as unusable when it does not
+            exist, is not of type oidc, has a roleMapping that gives no user a
+            role, or while externalBaseURL is empty. A write that leaves another
+            listed provider working is accepted.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '503':
           $ref: '#/components/responses/FollowerReadOnly'
         '401':
@@ -5664,7 +5788,16 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
         '409':
-          $ref: '#/components/responses/Conflict'
+          description: >-
+            Another object still references this provider; or its file holds
+            another object; or, with adminAuth.ssoOnly true or
+            adminAuth.localLoginEnabled false, no provider in adminAuth.providers
+            could sign anyone in afterwards ("delete would leave a dangling
+            reference: adminAuth.providers: names identityProvider ...").
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '503':
           $ref: '#/components/responses/FollowerReadOnly'
         '401':
@@ -6567,7 +6700,8 @@ paths:
     post:
       summary: Restore the whole config from a backup archive
       description: Replaces the current config, validates the result, and commits it as one revision.
-        If the archive yields an invalid config (including a literal, uncommittable secret) the working
+        If the archive yields an invalid config (including a literal, uncommittable secret, or an
+        SSO-only admin login without a usable identity provider) the working
         tree is rolled back to HEAD and nothing is committed. Max 8MB gzipped body.
       tags:
       - Backup & restore
@@ -6598,7 +6732,8 @@ paths:
     post:
       summary: Revert the whole config to a past commit
       description: Recorded as a new commit, so the revert is itself revertible. Rewrites every object,
-        so it needs admin scope for a token principal.
+        so it needs admin scope for a token principal. A commit whose admin login has no usable
+        identity provider while local sign-in is off is refused (400).
       tags:
       - Meta
       requestBody:
@@ -6700,7 +6835,8 @@ paths:
         to the stored settings (defaults filled in) writes nothing and makes no commit when the config
         repository has no uncommitted changes: the X-Config-Commit header is empty and no reload or
         event follows. Changing appName still commits; emptying it removes the key, and it reads back
-        as the default name.'
+        as the default name. The body replaces the whole object, so a key the server does not know is
+        refused rather than dropped; the reply of GET /api/settings is always accepted.'
       tags:
       - Settings
       requestBody:
@@ -6717,7 +6853,16 @@ paths:
               schema:
                 $ref: '#/components/schemas/Settings'
         '400':
-          $ref: '#/components/responses/BadRequest'
+          description: >-
+            Malformed or invalid settings. Unknown keys are named by dotted path,
+            at any depth: "ingressDiscovery.template.auth: unknown field", or
+            "a.b, c: unknown fields" for several (the first ten, then "and N
+            more"). An address reads "settings: <path>: \"<value>\" must be ...".
+            Nothing is written.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '503':
           $ref: '#/components/responses/FollowerReadOnly'
         '401':

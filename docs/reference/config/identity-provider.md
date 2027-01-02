@@ -91,7 +91,9 @@ roleMapping:
 > OIDC flow against the IdP, which is silent when the IdP session is still valid
 > and re-checks group membership. This bounds the offboarding window: a user
 > removed from a group or disabled at the IdP loses access at the proxy
-> listeners within an hour, without gpm holding server-side session state. There is no per-user
+> listeners within an hour, without gpm holding server-side session state. A user can
+> [sign out](../../how-to/per-host-sso.md#sign-a-user-out) at `/__gpm/oidc/logout`, which
+> clears the cookie in that browser and does not invalidate a copy of it. There is no per-user
 > revocation, but there is a global one: `POST /api/sso/revoke` (admin-gated;
 > also a button under Settings) moves a signed revocation watermark to "now",
 > invalidating every outstanding SSO session on this instance immediately:

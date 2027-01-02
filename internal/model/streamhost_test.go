@@ -402,15 +402,15 @@ func TestStreamHostDoesNotEmitRetiredKeys(t *testing.T) {
 	}
 }
 
-// idleTimeout and maxConnsPerSource are optional TCP limits: a positive
-// duration and a non-negative count, refused on a udp-only host.
+// idleTimeout, maxConnsPerSource and maxConns are optional TCP limits: a
+// positive duration and non-negative counts, refused on a udp-only host.
 func TestStreamHostTCPLimitsValidation(t *testing.T) {
 	base := func() StreamHost {
 		return StreamHost{ObjectMeta: ObjectMeta{Name: "s"}, ListenPort: 5432, Protocol: "tcp",
 			Target: StreamTarget{Host: "192.0.2.10", Port: 5432}}
 	}
 	ok := base()
-	ok.IdleTimeout, ok.MaxConnsPerSource = "10m", 8
+	ok.IdleTimeout, ok.MaxConnsPerSource, ok.MaxConns = "10m", 8, 500
 	if err := ok.Validate(); err != nil {
 		t.Fatalf("valid limits: %v", err)
 	}
@@ -424,6 +424,9 @@ func TestStreamHostTCPLimitsValidation(t *testing.T) {
 		"negative cap":  func(h *StreamHost) { h.MaxConnsPerSource = -1 },
 		"udp idle":      func(h *StreamHost) { h.Protocol = "udp"; h.IdleTimeout = "1m" },
 		"udp cap":       func(h *StreamHost) { h.Protocol = "udp"; h.MaxConnsPerSource = 4 },
+
+		"negative total cap": func(h *StreamHost) { h.MaxConns = -1 },
+		"udp total cap":      func(h *StreamHost) { h.Protocol = "udp"; h.MaxConns = 4 },
 	} {
 		h := base()
 		mut(&h)

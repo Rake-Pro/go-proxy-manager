@@ -13,6 +13,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/Rake-Pro/go-proxy-manager/internal/model"
 	"github.com/Rake-Pro/go-proxy-manager/internal/webhook"
 )
 
@@ -81,7 +82,7 @@ func (a *restAPI) do(ctx context.Context, method, path string, body, out any) er
 	}
 	req, err := http.NewRequestWithContext(ctx, method, target, reader)
 	if err != nil {
-		return fmt.Errorf("%s: build request: %w", a.name, err)
+		return fmt.Errorf("%s: build request: %w", a.name, model.RedactURLError(err))
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
@@ -94,7 +95,7 @@ func (a *restAPI) do(ctx context.Context, method, path string, body, out any) er
 		// The client's *url.Error repeats the whole URL, query and user name
 		// included; the method and path above already say which call failed.
 		var uerr *url.Error
-		if errors.As(err, &uerr) {
+		if errors.As(model.RedactURLError(err), &uerr) {
 			err = uerr.Err
 		}
 		return fmt.Errorf("%s: %s %s: %w", a.name, method, path, err)

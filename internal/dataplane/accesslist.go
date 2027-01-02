@@ -622,7 +622,7 @@ func anyAccessListHandler(lists []accessList, names []string, ipOf func(*http.Re
 		}
 		countDenial(r, reason)
 		log.Debug().Str("host", host).Str("accessListsMode", "any").Strs("accessLists", names).
-			Str("client", ip.String()).Str("path", logPath(r.URL.Path)).
+			Str("client", ip.String()).Str("path", requestLogPath(r)).
 			Msg("dataplane: no access list in the group allowed the request")
 		serveErrorPage(w, r, http.StatusForbidden, ep, host, func() {
 			http.Error(w, "Forbidden", http.StatusForbidden)
@@ -672,8 +672,15 @@ func parseNet(s string) *net.IPNet { return clientip.ParseNet(s) }
 // ones included) and v6 the rest, so a client walks only its own family and a
 // large feed of the other family costs it nothing. A rule with no networks of
 // a family is left out of that family's view, which cannot change a verdict.
+//
+// geoLoaded is set when the list has geo rules and reports, live, whether a
+// GeoIP database is loaded: without one the list itself denies every client,
+// allow rules included (see accessList.decide), so it exempts nobody either.
+// With a database the gate reads the geo rules only for a client no IP rule
+// matched, and such a client is never exempt.
 type rateLimitExemptList struct {
-	v4, v6 []exemptRule
+	v4, v6    []exemptRule
+	geoLoaded func() bool
 }
 
 type exemptRule struct {
@@ -681,9 +688,15 @@ type exemptRule struct {
 	allow bool
 }
 
-func newRateLimitExemptList(al model.AccessList) *rateLimitExemptList {
+func newRateLimitExemptList(al model.AccessList, geoLoaded func() bool) *rateLimitExemptList {
 	e := &rateLimitExemptList{}
-	for _, r := range compileAccessList(al).rules {
+	c := compileAccessList(al)
+	if c.hasGeo {
+		if e.geoLoaded = geoLoaded; geoLoaded == nil {
+			e.geoLoaded = func() bool { return false }
+		}
+	}
+	for _, r := range c.rules {
 		if r.paths != nil {
 			continue
 		}
@@ -736,6 +749,9 @@ func (e *rateLimitExemptList) rules(ip net.IP) []exemptRule {
 
 // exempt reports whether the "@<list>" exemption admits ip.
 func (e *rateLimitExemptList) exempt(ip net.IP) bool {
+	if e.geoLoaded != nil && !e.geoLoaded() {
+		return false
+	}
 	ok, _ := e.check(ip)
 	return ok
 }
@@ -793,7 +809,7 @@ func (reg *registry) rateLimitExemption(name string) func(net.IP) bool {
 		if reg.rateLimitExempt == nil {
 			reg.rateLimitExempt = map[string]*rateLimitExemptList{}
 		}
-		e = newRateLimitExemptList(al)
+		e = newRateLimitExemptList(al, reg.geoLoaded)
 		reg.rateLimitExempt[name] = e
 	}
 	return e.exempt

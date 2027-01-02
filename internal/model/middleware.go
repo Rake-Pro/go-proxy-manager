@@ -1,6 +1,7 @@
 package model
 
 import (
+	"crypto/x509/pkix"
 	"fmt"
 	"math"
 	"net"
@@ -190,6 +191,69 @@ func (a *AuthMiddleware) validate(owner string) error {
 	return nil
 }
 
+// certSubjectTypes maps the attribute names pkix.Name.String writes to the
+// field each one fills.
+var certSubjectTypes = map[string]func(*pkix.Name, string){
+	"CN":           func(n *pkix.Name, v string) { n.CommonName = v },
+	"SERIALNUMBER": func(n *pkix.Name, v string) { n.SerialNumber = v },
+	"C":            func(n *pkix.Name, v string) { n.Country = append(n.Country, v) },
+	"O":            func(n *pkix.Name, v string) { n.Organization = append(n.Organization, v) },
+	"OU":           func(n *pkix.Name, v string) { n.OrganizationalUnit = append(n.OrganizationalUnit, v) },
+	"L":            func(n *pkix.Name, v string) { n.Locality = append(n.Locality, v) },
+	"ST":           func(n *pkix.Name, v string) { n.Province = append(n.Province, v) },
+	"STREET":       func(n *pkix.Name, v string) { n.StreetAddress = append(n.StreetAddress, v) },
+	"POSTALCODE":   func(n *pkix.Name, v string) { n.PostalCode = append(n.PostalCode, v) },
+}
+
+// clientCertRoleKeyDead reports whether a clientCertRoles key can match no
+// certificate. The client-cert gate looks a certificate up by the text of its
+// full subject, and by its bare common name only when that holds no "=", so a
+// key with "=" matches only if it is exactly the text pkix.Name.String writes
+// for some subject. That is decided by reading the key back into a subject and
+// writing it again. A key naming an attribute by OID is never reported: its
+// value is an encoded one this does not read back.
+func clientCertRoleKeyDead(key string) bool {
+	if !strings.Contains(key, "=") {
+		return false
+	}
+	var n pkix.Name
+	var part strings.Builder
+	var typ string
+	haveType, dead, byOID := false, false, false
+	end := func() {
+		set, known := certSubjectTypes[typ]
+		switch {
+		case haveType && known:
+			set(&n, part.String())
+		case haveType && typ != "" && strings.Trim(typ, "0123456789.") == "":
+			byOID = true
+		default:
+			dead = true
+		}
+		part.Reset()
+		typ, haveType = "", false
+	}
+	for i := 0; i < len(key); i++ {
+		switch c := key[i]; {
+		case c == '\\' && i+1 < len(key):
+			i++
+			part.WriteByte(key[i])
+		case c == '=' && !haveType:
+			typ, haveType = part.String(), true
+			part.Reset()
+		case c == ',' || c == '+':
+			end()
+		default:
+			part.WriteByte(c)
+		}
+	}
+	end()
+	if dead || byOID {
+		return dead
+	}
+	return n.String() != key
+}
+
 // HeadersMiddleware mutates request/response headers declaratively (security
 // headers, Host spoofing, etc.) instead of via raw config text.
 type HeadersMiddleware struct {
@@ -211,9 +275,16 @@ type GuardMiddleware struct {
 	DenyStatus int            `json:"denyStatus,omitempty" yaml:"denyStatus,omitempty"` // default 403
 }
 
+// GuardTrigger.PathMatch values. Empty means GuardPathExact.
+const (
+	GuardPathExact         = "exact"          // the path equals an entry
+	GuardPathTrailingSlash = "trailing-slash" // the same, a trailing "/" ignored on both sides
+	GuardPathPrefix        = "prefix"         // the path is an entry or lies below it on a segment boundary
+)
+
 // GuardTrigger matches a request. A trigger matches when ALL of its set fields
-// match: the path equals one of Paths (if any), the method is one of Methods (if
-// any), and every QueryEquals arg equals its value.
+// match: the path matches one of Paths (if any; see PathMatch), the method is
+// one of Methods (if any), and every QueryEquals arg equals its value.
 type GuardTrigger struct {
 	// Name is an optional label for the trigger. A denial by a named trigger is
 	// reported to analytics as the signature "guard:<name>"; unnamed triggers
@@ -223,6 +294,39 @@ type GuardTrigger struct {
 	Paths       []string          `json:"paths,omitempty" yaml:"paths,omitempty"`
 	Methods     []string          `json:"methods,omitempty" yaml:"methods,omitempty"`
 	QueryEquals map[string]string `json:"queryEquals,omitempty" yaml:"queryEquals,omitempty"`
+	// PathMatch selects how Paths are compared with the cleaned, decoded
+	// request path: GuardPathExact (the default), GuardPathTrailingSlash or
+	// GuardPathPrefix, which uses the rule locations match by.
+	PathMatch string `json:"pathMatch,omitempty" yaml:"pathMatch,omitempty"`
+	// CaseInsensitive compares Paths without regard to letter case, for
+	// upstreams that route that way. It does not affect QueryEquals.
+	CaseInsensitive bool `json:"caseInsensitive,omitempty" yaml:"caseInsensitive,omitempty"`
+}
+
+// validatePathMatch checks the opt-in path matching keys. A trigger that sets
+// neither is not looked at, so a stored one keeps loading whatever its paths.
+func (t GuardTrigger) validatePathMatch(prefix string) error {
+	if t.PathMatch == "" && !t.CaseInsensitive {
+		return nil
+	}
+	switch t.PathMatch {
+	case "", GuardPathExact, GuardPathTrailingSlash, GuardPathPrefix:
+	default:
+		return fmt.Errorf("%spathMatch: must be %s|%s|%s, got %q", prefix, GuardPathExact, GuardPathTrailingSlash, GuardPathPrefix, t.PathMatch)
+	}
+	if len(t.Paths) == 0 {
+		key := "pathMatch"
+		if t.PathMatch == "" {
+			key = "caseInsensitive"
+		}
+		return fmt.Errorf("%s%s: requires paths (without them the trigger covers every path)", prefix, key)
+	}
+	for i, p := range t.Paths {
+		if !strings.HasPrefix(p, "/") {
+			return fmt.Errorf("%spaths[%d]: %q must start with %q when pathMatch or caseInsensitive is set", prefix, i, p, "/")
+		}
+	}
+	return nil
 }
 
 // RateLimitMiddleware throttles a host's requests with a per-client-IP token
@@ -970,6 +1074,9 @@ func (m Middleware) Validate() error {
 						return fmt.Errorf("guard: triggers[%d].name: at most 64 characters", i)
 					}
 				}
+				if err := t.validatePathMatch(fmt.Sprintf("middleware %q: guard.triggers[%d].", m.Name, i)); err != nil {
+					return err
+				}
 			}
 		}
 		if m.Guard == nil || len(m.Guard.Triggers) == 0 {
@@ -1036,10 +1143,11 @@ func (b *BouncerMiddleware) validate(name string) error {
 	}
 	u, err := url.Parse(b.URL)
 	if err != nil {
-		return fmt.Errorf("middleware %q: bouncer.url: is not a valid URL: %w", name, err)
+		// Not err: a parse error repeats the URL, which may hold a credential.
+		return fmt.Errorf("middleware %q: bouncer.url: is not a valid URL, got %q", name, RedactURL(b.URL))
 	}
 	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return fmt.Errorf("middleware %q: bouncer.url: must be an absolute http(s) URL, got %q", name, b.URL)
+		return fmt.Errorf("middleware %q: bouncer.url: must be an absolute http(s) URL, got %q", name, RedactURL(b.URL))
 	}
 	// The CrowdSec LAPI authenticates every bouncer call by API key; without one
 	// every request would 403 and the middleware would silently run on its

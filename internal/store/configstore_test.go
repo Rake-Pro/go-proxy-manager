@@ -1665,64 +1665,62 @@ func TestSaveSettingsUnchangedOnADirtyTreeCommits(t *testing.T) {
 	}
 }
 
-// Stored settings that the settings write refuses (made so out of band, by
-// removing an object they name) still get that refusal on an identical write:
-// the unchanged check comes after the validations, never instead of them.
-func TestSaveSettingsUnchangedStillRefusesAStoredBadState(t *testing.T) {
+// Stored settings with a reference error made out of band take the same
+// treatment as any other write: an identical or unrelated settings write
+// passes, and one that adds an error is refused with that error.
+func TestSaveSettingsOnAStoredBadState(t *testing.T) {
 	ctx := context.Background()
 	author := Author{Name: "admin", Email: "admin@example.com"}
-	oidc := model.IdentityProvider{
-		ObjectMeta: model.ObjectMeta{Name: "idp"},
-		Type:       model.IdPTypeOIDC,
-		OIDC:       &model.OIDCSpec{IssuerURL: "https://idp.example.com", ClientID: "gpm"},
-	}
-	office := model.AccessList{ObjectMeta: model.ObjectMeta{Name: "office"}, DefaultAction: model.ActionDeny,
-		Rules: []model.IPRule{{CIDR: "192.0.2.0/24", Action: model.ActionAllow}}}
 	cases := []struct {
 		name   string
-		obj    model.Object
 		file   string
 		mutate func(*model.Settings)
+		worse  func(*model.Settings)
 		want   string
 	}{
-		{"pathBlock names a removed list", office, "access-lists/office.yaml", func(s *model.Settings) {
+		{"pathBlock names a removed list", "access-lists/office.yaml", func(s *model.Settings) {
 			s.PathBlock = &model.PathBlockMiddleware{Extensions: []string{".php"}, AllowFrom: []string{"@office"}}
-		}, `pathBlock.allowFrom: references unknown accessList "office"`},
-		{"ssoOnly names a removed provider", oidc, "identity-providers/idp.yaml", func(s *model.Settings) {
+		}, func(s *model.Settings) { s.PathBlock.AllowFrom = append(s.PathBlock.AllowFrom, "@typo") },
+			`pathBlock.allowFrom: references unknown accessList "typo"`},
+		{"ssoOnly names a removed provider", "identity-providers/idp.yaml", func(s *model.Settings) {
 			s.AdminAuth = model.AdminAuthSettings{Providers: []string{"idp"}, SSOOnly: true}
-		}, "does not exist"},
+		}, func(s *model.Settings) { s.AdminAuth.Providers = append(s.AdminAuth.Providers, "typo") },
+			`adminAuth.providers: names identityProvider "typo", which does not exist`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			st := newTestStore(t)
-			if _, err := st.Save(ctx, tc.obj, author); err != nil {
-				t.Fatal(err)
+			for _, o := range []model.Object{adminOIDC("idp"), allowList("office")} {
+				if _, err := st.Save(ctx, o, author); err != nil {
+					t.Fatal(err)
+				}
 			}
-			_, s, err := st.Load(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
-			tc.mutate(&s)
-			if _, err := st.SaveSettings(ctx, s, author); err != nil {
-				t.Fatalf("seed settings: %v", err)
-			}
-			if err := os.Remove(filepath.Join(st.Dir(), filepath.FromSlash(tc.file))); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := st.git.CommitAll(ctx, "out of band", Author{}); err != nil {
-				t.Fatal(err)
-			}
-			head, _ := st.Head(ctx)
+			editSettings(t, st, tc.mutate)
+			head := commitOutOfBand(t, st, tc.file)
 			_, stored, err := st.Load(ctx)
 			if err != nil {
 				t.Fatalf("the stored state must still load: %v", err)
 			}
-			sha, err := st.SaveSettings(ctx, stored, author)
-			if err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("identical write: sha %q, err %v; want the refusal %q", sha, err, tc.want)
+			if sha, err := st.SaveSettings(ctx, stored, author); err != nil || sha != "" || headOf(t, st) != head {
+				t.Fatalf("identical write: sha %q, err %v; want no commit and no error", sha, err)
 			}
-			if now, _ := st.Head(ctx); now != head {
+			worse := stored
+			if stored.PathBlock != nil {
+				pb := *stored.PathBlock
+				worse.PathBlock = &pb
+			}
+			tc.worse(&worse)
+			if _, err := st.SaveSettings(ctx, worse, author); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want the added error %q", err, tc.want)
+			}
+			if headOf(t, st) != head {
 				t.Fatal("a refused write moved HEAD")
+			}
+			if _, _, err := st.UpdateSettings(ctx, func(s *model.Settings) error {
+				s.SavedFilters = []model.SavedFilter{{Name: "Outside", List: "logs", Query: "-status:2xx"}}
+				return nil
+			}, author); err != nil {
+				t.Fatalf("an unrelated settings write: %v", err)
 			}
 		})
 	}

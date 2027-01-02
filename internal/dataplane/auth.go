@@ -3,6 +3,7 @@ package dataplane
 import (
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/Rake-Pro/go-proxy-manager/internal/auth"
@@ -108,15 +109,16 @@ type interactiveGate struct {
 }
 
 // ownedPaths is the pass-through path set of one interactive gate: the exact
-// OIDC callback path, or an auth-request outpost prefix.
+// OIDC callback and sign-out paths (oidcOwnedPaths), or an auth-request outpost
+// prefix.
 type ownedPaths struct {
-	exact  string
+	exact  []string
 	prefix string
 }
 
 func (o ownedPaths) owns(path string) bool {
-	if o.exact != "" {
-		return path == o.exact
+	if len(o.exact) > 0 {
+		return slices.Contains(o.exact, path)
 	}
 	return ownsOutpostPath(o.prefix, path)
 }
@@ -124,12 +126,10 @@ func (o ownedPaths) owns(path string) bool {
 // overlaps reports whether some path is owned by both sets.
 func (o ownedPaths) overlaps(p ownedPaths) bool {
 	switch {
-	case o.exact != "" && p.exact != "":
-		return o.exact == p.exact
-	case o.exact != "":
-		return p.owns(o.exact)
-	case p.exact != "":
-		return o.owns(p.exact)
+	case len(o.exact) > 0:
+		return slices.ContainsFunc(o.exact, p.owns)
+	case len(p.exact) > 0:
+		return slices.ContainsFunc(p.exact, o.owns)
 	}
 	return o.owns(p.prefix) || p.owns(o.prefix)
 }
@@ -147,27 +147,27 @@ func interactiveMode(a model.AuthMiddleware, reg *registry) bool {
 }
 
 // interactiveOwned returns the pass-through paths of the interactive gate an
-// auth spec compiles to; ok is false when the spec is not an interactive gate.
-// It follows authHandler's mode resolution and compiles nothing.
-func interactiveOwned(a model.AuthMiddleware, reg *registry) (o ownedPaths, ok bool) {
-	if a.Mode == model.AuthModeClientCert || a.Mode == model.AuthModeBasic {
-		return o, false
-	}
-	idp, found := reg.idps[a.IdentityProvider]
-	if !found {
-		return o, false
-	}
+// auth spec asks for; ok is false when the spec is not an interactive gate. It
+// follows authHandler's mode resolution and compiles nothing. usable is false
+// when the provider is missing or of another type, so the gate can only answer
+// 503; an auth-request gate then owns the default outpost prefix, as there is
+// no provider setting to read another from.
+func interactiveOwned(a model.AuthMiddleware, reg *registry) (o ownedPaths, usable, ok bool) {
+	idp := reg.idps[a.IdentityProvider]
 	mode := a.Mode
 	if mode == "" {
 		mode = idp.Type
 	}
-	switch {
-	case mode == model.AuthModeAuthRequest && idp.AuthRequest != nil:
-		return ownedPaths{prefix: outpostPrefix(*idp.AuthRequest)}, true
-	case mode == model.AuthModeOIDC && idp.OIDC != nil:
-		return ownedPaths{exact: oidcCallbackPath}, true
+	switch mode {
+	case model.AuthModeAuthRequest:
+		if idp.AuthRequest == nil {
+			return ownedPaths{prefix: defaultOutpostPrefix}, false, true
+		}
+		return ownedPaths{prefix: outpostPrefix(*idp.AuthRequest)}, true, true
+	case model.AuthModeOIDC:
+		return ownedPaths{exact: oidcOwnedPaths}, idp.OIDC != nil, true
 	}
-	return o, false
+	return o, false, false
 }
 
 // forwardAuthGate enforces a trusted forward-auth identity and role policy. host

@@ -26,6 +26,8 @@ Terminates TLS for one or more domains and reverse-proxies to an upstream.
 | <span id="proxy-host-security-headers"></span>  `securityHeaders` | map[string]string \| map[string]{value,scope} | no | Merges over [`settings.securityHeaders`](settings/security-headers.md) per key for this host (replacing the settings value **and its scope** for a header it names). Unset uses the settings-level default unchanged. |
 | <span id="proxy-host-strip-response-headers"></span>  `stripResponseHeaders` | []string | no | Response headers removed from what this host's upstream sends, **in addition to** [`settings.stripResponseHeaders`](settings/security-headers.md#strip-response-headers-section) (union, not replacement: a host cannot opt out of a fleet-level strip). |
 | <span id="proxy-host-path-block"></span>  `pathBlock` | string | no | `inherit` (default, also when unset) or `off`. `off` takes this host out of the fleet list [`settings.pathBlock`](settings/path-block.md), for an application that serves listed paths on purpose. A `type: path-block` [middleware](middleware.md#pathblockmiddleware-pathblock) the host or a location references always applies. On a discovery-managed host set it on the discovery template or profile: a hand edit is rebuilt away at the next reconcile. |
+| <span id="proxy-host-access-log"></span>  `accessLog` | HostAccessLog | no | What this host's request records may contain ([below](#access-log-redaction-accesslog)). Unset records the path as it is. It does not switch access logging on. |
+| <span id="proxy-host-access-log-redact-paths"></span>  `accessLog.redactPaths` | []string | no | Path prefixes whose remainder is replaced by `<redacted>` before the path is stored or logged. Each starts with `/`; at most 64 entries of at most 256 bytes. On a discovery-managed host set it on the discovery template or profile: a hand edit is rebuilt away at the next reconcile. |
 | <span id="proxy-host-trusted-proxies"></span>  `trustedProxies` | []string (nullable) | no | The L7 proxies whose `X-Forwarded-For` is believed when deriving this host's client IP. **Three states:** omitted or `null` inherits [`settings.trustedProxies`](settings/trusted-proxies.md); `[]` trusts nobody for this host whatever the fleet default is; a non-empty list **replaces** the fleet list (never extends it). See [Per-host override](settings/trusted-proxies.md#per-host-override-absent-is-not-the-same-as-empty) and [Client IP and the three trust tiers](../../concepts/request-pipeline.md#client-ip-and-the-three-trust-tiers). |
 
 **Upstream**: a single backend target. Used by `proxyHost.upstream`,
@@ -34,7 +36,7 @@ Terminates TLS for one or more domains and reverse-proxies to an upstream.
 | Key | Type | Default | Required | Description |
 |-----|------|---------|----------|-------------|
 | <span id="proxy-host-upstream-scheme"></span>  `scheme` | string | none | yes | `http` or `https`. |
-| <span id="proxy-host-upstream-host"></span>  `host` | string | none | yes | Backend hostname or IP. |
+| <span id="proxy-host-upstream-host"></span>  `host` | string | none | yes | Backend hostname or IP address, without scheme, port or brackets ([Addresses are checked by syntax](../../concepts/config-model.md#addresses-are-checked-by-syntax)). |
 | <span id="proxy-host-upstream-port"></span>  `port` | int | none | yes | 1-65535. |
 | <span id="proxy-host-upstream-path"></span>  `path` | string | `""` | no | Base path prefixed to every forwarded request: `/api` turns a client `/v1/x` into `/api/v1/x`. Must be absolute, must not contain `.`/`..` segments, `\`, `;`, a query string or a fragment. Applied **last**, after any location prefix strip and any rewrite middleware. |
 | <span id="proxy-host-upstream-host-header"></span>  `hostHeader` | string | `""` | no | Host header sent upstream. `""` keeps the client's Host (today's behaviour); `upstream` sends the upstream's own `host:port`; anything else is sent literally and must be a hostname, optionally `host:port`. It never changes the TLS server name (SNI), which is always taken from `host`. |
@@ -239,6 +241,48 @@ compression: {enabled: true}
 locations:
   - path: /metrics
     accessLists: [internal-only]      # /metrics also requires the internal CIDR
+```
+
+## Access log redaction (`accessLog`)
+
+Some applications carry a secret in the path (webhook ids, share tokens, one-time links). `accessLog.redactPaths` keeps it out of what gpm records; nothing is redacted by default.
+
+| Entry | Request path | Recorded as |
+|---|---|---|
+| `/api/webhook/` | `/api/webhook/4f1c...` | `/api/webhook/<redacted>` |
+| `/api/webhook/` | `/api/webhook/4f1c.../retry` | `/api/webhook/<redacted>` |
+| `/api/webhook/` | `/api/webhook` or `/api/webhook/` | unchanged, nothing follows the prefix |
+| `/api/webhook` (the same entry) | `/api/webhooks/list` | unchanged, a prefix ends at a `/` |
+
+- **The rule.** Write each prefix as the client sends it. Such an entry holds for every request to a name in this host's `domains`: served, refused by any gate, redirected, failed at the upstream, or answered while the host is in maintenance or `disabled`.
+- **Matching.** Against the decoded path with `//` and dot segments resolved, without regard to letter case. When several entries match, the shortest applies. The letter case, the port and a trailing dot of the request's `Host` do not matter.
+- **Below a `stripPrefix` location** an entry may also leave out the location's path: with location `/app`, `/api/webhook/` covers `/app/api/webhook/...` as well, for refused requests too.
+- **The target of a `rewrite`** is not a safe entry. It applies only to requests that reach the rewrite: one refused before it is recorded with the path the client sent. The upstream's base path (`upstream.path`) never appears in a record, so an entry that starts with it matches nothing.
+- **Where it applies.** The Access Logs page and `GET /api/logs`, its CSV and JSON export, the access and slow-request log lines, the `upstream error` and other log lines that name the request path, and the path the analytics collector classifies.
+- **Analytics.** The threat signatures no longer see what follows the prefix on this host. Paths are never stored in analytics, with or without this key.
+- **Where it does not apply.** Requests to the upstream, to an `auth-request` server and to an `http` bouncer hook carry the full path, because they act on it. Those services keep logs of their own.
+- **A deleted host** has no entries left. Clients that keep calling it get a `404` that is recorded with the full path, as for any name gpm does not know. Set `disabled: true` instead of deleting the host while they still call.
+- **A name that moves.** When an enabled host serves a name a disabled host also lists, only the enabled host's entries apply to it. Copy them over.
+- **Query strings** are never recorded, so they need no entry.
+- **Existing records.** Entries already in the buffer or in shipped logs are not changed. Clear the buffer (`DELETE /api/logs`) after adding an entry.
+- **Limits.** At most 64 entries per host, discovery template or profile, each at most 256 bytes.
+- **Refused on write:** more than that, an empty entry, one without a leading `/`, and forms that could never match (`//`, `.` or `..` segments, trailing white space, or any of `?`, `#`, `%`, `\`, `;`).
+
+Anyone who can read `GET /api/logs` (an admin session, a token with `*:read`) reads the recorded paths. Prefixes worth checking for in your applications:
+
+| Kind | Typical prefixes |
+|---|---|
+| Incoming webhooks | `/api/webhook/`, `/webhook/`, `/hooks/` |
+| Share links | `/s/`, `/share/` |
+| Password reset, invitation and one-time links | `/reset/`, `/invite/`, `/verify/` |
+
+```yaml
+name: automation
+domains: [automation.example.com]
+upstream: {scheme: http, host: 192.0.2.40, port: 8123}
+tls: {certificateRef: wildcard, forceSSL: true}
+accessLog:
+  redactPaths: [/api/webhook/]
 ```
 
 <span id="proxy-host-inline-auth-and-rate-limit"></span>

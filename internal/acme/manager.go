@@ -939,7 +939,22 @@ func newWebhookDNSFromConfig(p model.DNSProvider) (DNSSolver, error) {
 	if c.AllowInsecureLocal, err = resolveFlag(p, "allowInsecureLocal"); err != nil {
 		return nil, err
 	}
+	warnDeprecatedURL(p, "url", c.URL, c.AllowInsecureLocal)
 	return NewWebhookDNSSolver(c)
+}
+
+// warnDeprecatedURL logs the two URL forms a write refuses and a stored
+// provider may still use for now. It runs on the resolved value, so it covers
+// placeholders too; the URL may hold a credential, so it is never logged.
+func warnDeprecatedURL(p model.DNSProvider, key, raw string, allowLocal bool) {
+	if p.Provider == model.DNSProviderACMEDNS && model.HasURLUserInfo(raw) {
+		log.Warn().Str("dnsProvider", p.Name).Str("key", "config."+key).
+			Msg("acme: the dns provider's URL contains user info (user:password@); it is still sent as HTTP basic auth, but this form is deprecated and will be refused, remove it from the URL")
+	}
+	if !allowLocal && model.IsLocalhostURL(raw) {
+		log.Warn().Str("dnsProvider", p.Name).Str("key", "config."+key).
+			Msg("acme: the dns provider's URL points at localhost without config.allowInsecureLocal; it still works, but this is deprecated and will be refused, set config.allowInsecureLocal to \"true\"")
+	}
 }
 
 // newACMEDNSFromConfig builds an acme-dns solver from the config map.
@@ -963,6 +978,7 @@ func newACMEDNSFromConfig(p model.DNSProvider) (DNSSolver, error) {
 	if c.AllowInsecureLocal, err = resolveFlag(p, "allowInsecureLocal"); err != nil {
 		return nil, err
 	}
+	warnDeprecatedURL(p, "baseURL", c.BaseURL, c.AllowInsecureLocal)
 	return NewACMEDNSSolver(c)
 }
 

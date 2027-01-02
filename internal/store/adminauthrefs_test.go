@@ -18,10 +18,13 @@ func TestSaveSettingsRejectsUnusableSSOOnlyProviders(t *testing.T) {
 	author := Author{Name: "admin", Email: "admin@example.com"}
 
 	oidc := model.IdentityProvider{
-		ObjectMeta: model.ObjectMeta{Name: "authentik-oidc"},
-		Type:       model.IdPTypeOIDC,
-		OIDC:       &model.OIDCSpec{IssuerURL: "https://idp.example.com", ClientID: "gpm"},
+		ObjectMeta:  model.ObjectMeta{Name: "authentik-oidc"},
+		Type:        model.IdPTypeOIDC,
+		OIDC:        &model.OIDCSpec{IssuerURL: "https://idp.example.com", ClientID: "gpm"},
+		RoleMapping: &model.RoleMapping{AdminGroups: []string{"admins"}},
 	}
+	noRole := oidc
+	noRole.RoleMapping = nil
 	forwardAuth := model.IdentityProvider{
 		ObjectMeta:  model.ObjectMeta{Name: "authentik-proxy"},
 		Type:        model.IdPTypeForwardAuth,
@@ -32,6 +35,7 @@ func TestSaveSettingsRejectsUnusableSSOOnlyProviders(t *testing.T) {
 		name     string
 		idps     []model.IdentityProvider
 		auth     model.AdminAuthSettings
+		noBase   bool
 		wantErr  bool
 		contains []string
 	}{
@@ -60,6 +64,28 @@ func TestSaveSettingsRejectsUnusableSSOOnlyProviders(t *testing.T) {
 			contains: []string{`"authentik-proxy"`, model.IdPTypeForwardAuth},
 		},
 		{
+			name:     "ssoOnly with a typo beside a working provider is refused on the settings write",
+			idps:     []model.IdentityProvider{oidc},
+			auth:     model.AdminAuthSettings{Providers: []string{"authentik-oidc", "typo"}, SSOOnly: true},
+			wantErr:  true,
+			contains: []string{`"typo"`, "does not exist"},
+		},
+		{
+			name:     "ssoOnly with a provider that maps no role is refused",
+			idps:     []model.IdentityProvider{noRole},
+			auth:     model.AdminAuthSettings{Providers: []string{"authentik-oidc"}, SSOOnly: true},
+			wantErr:  true,
+			contains: []string{"roleMapping gives no user a role"},
+		},
+		{
+			name:     "ssoOnly without an externalBaseURL is refused",
+			idps:     []model.IdentityProvider{oidc},
+			auth:     model.AdminAuthSettings{Providers: []string{"authentik-oidc"}, SSOOnly: true},
+			noBase:   true,
+			wantErr:  true,
+			contains: []string{"externalBaseURL must be configured"},
+		},
+		{
 			name:     "no login method at all is refused by Validate",
 			auth:     model.AdminAuthSettings{LocalLoginEnabled: false},
 			wantErr:  true,
@@ -80,6 +106,9 @@ func TestSaveSettingsRejectsUnusableSSOOnlyProviders(t *testing.T) {
 				t.Fatalf("load: %v", err)
 			}
 			s.AdminAuth = tc.auth
+			if !tc.noBase {
+				s.ExternalBaseURL = "https://gpm.example.com"
+			}
 
 			_, err = st.SaveSettings(ctx, s, author)
 			if tc.wantErr != (err != nil) {

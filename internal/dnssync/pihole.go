@@ -9,12 +9,13 @@ import (
 	"io"
 	"maps"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"strings"
 	"time"
 
+	"github.com/Rake-Pro/go-proxy-manager/internal/dataplane"
 	"github.com/Rake-Pro/go-proxy-manager/internal/model"
+	"github.com/Rake-Pro/go-proxy-manager/internal/netguard"
 	"github.com/rs/zerolog/log"
 )
 
@@ -33,6 +34,9 @@ type piholeClient struct {
 	base   string
 	pass   string
 	client *http.Client
+	// pinned: client belongs to this run alone, and logout closes its
+	// connections.
+	pinned bool
 	sid    string
 }
 
@@ -53,7 +57,7 @@ func (p *piholeClient) do(ctx context.Context, method, path string, body any) ([
 	}
 	req, err := http.NewRequestWithContext(ctx, method, p.base+path, rdr)
 	if err != nil {
-		return nil, fmt.Errorf("pihole: build request: %w", err)
+		return nil, fmt.Errorf("pihole: build request: %w", model.RedactURLError(err))
 	}
 	req.Header.Set("Accept", "application/json")
 	if body != nil {
@@ -64,7 +68,7 @@ func (p *piholeClient) do(ctx context.Context, method, path string, body any) ([
 	}
 	resp, err := p.client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("pihole: %s %s: %w", method, path, err)
+		return nil, fmt.Errorf("pihole: %s %s: %w", method, path, model.RedactURLError(err))
 	}
 	defer resp.Body.Close()
 	buf := new(bytes.Buffer)
@@ -115,6 +119,9 @@ func (p *piholeClient) login(ctx context.Context) error {
 // aborted run locks the operator out of their own admin UI. Cancellation
 // propagation is deliberately traded for a short fixed deadline.
 func (p *piholeClient) logout(ctx context.Context) {
+	if p.pinned {
+		defer p.client.CloseIdleConnections()
+	}
 	if p.sid == "" {
 		return
 	}
@@ -270,8 +277,16 @@ func (s *Syncer) piholeConnect(ctx context.Context, conf model.PiholeDNSSync) (*
 		return nil, piholeState{}, fmt.Errorf("pihole: resolve appPassword: %w", err)
 	}
 	s.warnPlaintextPihole(conf.URL)
-	c := newPiholeClient(conf.URL, pass, s.client)
+	client := s.client
+	if !conf.TLS.IsZero() {
+		// A client of its own per run, so no pooled connection ever outlives the
+		// pin set it was verified under.
+		client = newClient(dataplane.PinnedTLSConfig(conf.TLS))
+	}
+	c := newPiholeClient(conf.URL, pass, client)
+	c.pinned = !conf.TLS.IsZero()
 	if err := c.login(ctx); err != nil {
+		c.logout(ctx)
 		return nil, piholeState{}, err
 	}
 	state, err := readPiholeState(ctx, c)
@@ -283,21 +298,18 @@ func (s *Syncer) piholeConnect(ctx context.Context, conf model.PiholeDNSSync) (*
 }
 
 // plaintextHost returns the host of raw and true when raw is an http:// URL
-// whose host is not a loopback name or address, i.e. one where the application
-// password and the session id cross a network in clear text.
+// whose host is not gpm's own (netguard.IsLocalHost), i.e. one where the
+// application password and the session id cross a network in clear text.
 func plaintextHost(raw string) (string, bool) {
 	u, err := url.Parse(raw)
 	if err != nil || !strings.EqualFold(u.Scheme, "http") {
 		return "", false
 	}
-	host := u.Hostname()
-	if strings.EqualFold(host, "localhost") {
-		return "", false
+	host, ok := model.URLHost(raw)
+	if !ok {
+		host = "(redacted)" // not certain to be the host, it may be a part of a password
 	}
-	if ip, err := netip.ParseAddr(host); err == nil && ip.Unmap().IsLoopback() {
-		return "", false
-	}
-	return u.Host, true
+	return host, !netguard.IsLocalHost(u.Hostname())
 }
 
 // warnPlaintextPihole logs a warning, once per configured URL, when the
@@ -313,7 +325,7 @@ func (s *Syncer) warnPlaintextPihole(raw string) {
 	s.mu.Unlock()
 	if !seen {
 		log.Warn().Str("host", host).
-			Msg("dnssync: dnsSync.pihole.url is plain http on a non-loopback host; the application password and session id are sent unencrypted, use an https URL")
+			Msg("dnssync: dnsSync.pihole.url is plain http on a non-loopback host; the application password and session id are sent unencrypted, use an https URL (dnsSync.pihole.tls.pinnedCertSHA256 pins a self-signed certificate)")
 	}
 }
 

@@ -62,9 +62,11 @@ redistribution.
 An explicit `onUnknown` always wins over both defaults. Codes must be
 upper-case two-letter codes; anything else is refused at write time.
 
-**With geo rules configured and no database loaded, every IP is unknown**, so
-`onUnknown` alone decides: which means a whitelist list denies outright. That
-is the same fail-closed rule the L4 path applies to a stream host.
+**With geo rules configured and no database loaded, the list denies everyone**,
+its own allow rules and `onUnknown: allow` included, on proxy and stream hosts
+alike. It then also exempts nobody through an `@<list>` reference in the
+`allowFrom` of a rate limit or a path block. Loading the database takes effect on
+the next request.
 
 ```yaml
 name: no-sanctioned
@@ -105,9 +107,12 @@ evaluation moves on to the next rule and then `defaultAction`.
 
 Entries are bounded too: a
 default route (`0.0.0.0/0`, `::/0`), a prefix broader than `/8` (IPv4) or `/32`
-(IPv6), or any network that overlaps a non-public range (loopback, link-local,
-RFC1918, ULA, CGNAT `100.64.0.0/10`, multicast, `192.0.0.0/24`, `198.18.0.0/15`,
-`64:ff9b::/96`) refuses the whole fetch. An IPv4-mapped entry
+(IPv6), any network that overlaps a non-public range (loopback, link-local,
+RFC1918, ULA, CGNAT `100.64.0.0/10`, multicast, `0.0.0.0/8`, `192.0.0.0/24`,
+`198.18.0.0/15`, `240.0.0.0/4`),
+a 6to4 network that covers one of them, or any network that overlaps a
+translation prefix (`::/96`, `::ffff:0:0:0/96`, `64:ff9b::/96`,
+`64:ff9b:1::/48`) refuses the whole fetch. An IPv4-mapped entry
 (`::ffff:192.0.2.0/120`) is judged and stored as the IPv4 network it matches
 (`192.0.2.0/24`), so the IPv4 limits apply to it.
 

@@ -56,7 +56,7 @@ Every object also carries the shared keys `displayName`, `labels`, `tags` and `d
 
 - **All must pass.** Every referenced auth middleware and inline `auth` block that applies to the route gates it.
 - **Run order.** The location's inline block, then the host's inline block, then the referenced auth middlewares last-referenced first; a location's referenced gates run before its host's. The first gate that refuses or redirects answers the request.
-- **Pass-through paths.** An `auth-request` gate's outpost `pathPrefix` and an `oidc` gate's callback `/__gpm/oidc/callback` are served by that gate, never gated by it. Every `basic`, `client-cert` and `forward-auth` gate on the route still applies its full rule there (`allowFrom` included); another `oidc` or `auth-request` gate applies only if it runs before the owning gate.
+- **Pass-through paths.** An `auth-request` gate's outpost `pathPrefix` and an `oidc` gate's callback `/__gpm/oidc/callback` and sign-out path `/__gpm/oidc/logout` are served by that gate, never gated by it. Every `basic`, `client-cert` and `forward-auth` gate on the route still applies its full rule there (`allowFrom` included); another `oidc` or `auth-request` gate applies only if it runs before the owning gate.
 
 See [Several auth gates on one route](../../concepts/request-pipeline.md#several-auth-gates-on-one-route).
 
@@ -124,6 +124,9 @@ certificate subject to a role: the key is the RFC 2253 subject (`CN=ops,O=Corp`)
 or its bare common name, the value is the role `requiredRoles` is checked
 against. A common name that contains `=` is matched only through the full
 subject, so a CN cannot spell another certificate's subject and take its role.
+A key that contains `=` and is not a subject in the exact form gpm writes
+(upper-case attribute names, no space after the comma, most specific attribute
+first) can match no certificate and is reported as a config warning.
 With no mapping, any verified certificate passes; with a mapping, an unmapped
 subject or an insufficient role gets `403`. `requiredRoles` without a
 mapping is refused at validation (it could never match).
@@ -156,6 +159,11 @@ In `oidc` mode gpm is itself the OIDC relying party for the host.
   sets a signed, stateless SSO session cookie.
 - **Roles.** `requiredRoles` is enforced through the IdP's `roleMapping`; with
   no role mapping and no required roles the gate just requires a valid login.
+  A `roleMapping` that is present but gives no user a role refuses everyone and
+  is reported as a config warning.
+- **Sign-out.** `/__gpm/oidc/logout` ends the session in this browser, and at the
+  IdP when it publishes an end-session endpoint
+  ([Sign a user out](../../how-to/per-host-sso.md#sign-a-user-out)).
 - **Redirect URI.** Register `https://<domain>/__gpm/oidc/callback` on the IdP
   for every domain of the host. The URI never carries a port.
 - **On a location.** The callback path lies outside the location. gpm lets the
@@ -210,21 +218,39 @@ At least one of the four must be set.
 | Key | Type | Default | Required | Description |
 |-----|------|---------|----------|-------------|
 | <span id="middleware-guard-triggers-name"></span>  `name` | string | none | no | Optional label (object-name characters, at most 64). A denial by this trigger is reported to Analytics as the signature `guard:<name>`; unnamed triggers count under the `guard` denial reason only. |
-| <span id="middleware-guard-triggers-paths"></span>  `paths` | []string | none | no | Exact request paths this trigger covers. Matching is exact, see [the four path mechanisms](../../concepts/which-mechanism.md#four-path-aware-mechanisms). |
+| <span id="middleware-guard-triggers-paths"></span>  `paths` | []string | none | no | Request paths this trigger covers, compared exactly unless `pathMatch` or `caseInsensitive` is set. See [Path matching](#guard-path-matching). |
+| <span id="middleware-guard-triggers-path-match"></span>  `pathMatch` | string | `exact` | no | How `paths` are compared: `exact`, `trailing-slash` (a trailing `/` on either side is ignored) or `prefix` (the path or anything below it). Needs `paths`, each starting with `/`. |
+| <span id="middleware-guard-triggers-case-insensitive"></span>  `caseInsensitive` | bool | `false` | no | Compare `paths` without regard to letter case. Needs `paths`, each starting with `/`. |
 | <span id="middleware-guard-triggers-methods"></span>  `methods` | []string | none | no | HTTP methods this trigger covers, matched without regard to letter case. Listing `GET` also covers `HEAD`. The method compared is the one on the request line: a method-override parameter (a `_method` form or query field, or an `X-HTTP-Method-Override` header) is not read. If your backend honours such an override, list `POST` in the trigger as well. |
 | <span id="middleware-guard-triggers-query-equals"></span>  `queryEquals` | map[string]string | none | no | Query parameters that must equal these values for the trigger to fire. See the `;` note below. |
 
 A trigger with no field set matches every request, which is a deny-all guard;
 that is legal and occasionally what you want behind an `allowFrom`.
 
-> **`paths` is byte-exact.** A trigger path is compared with the normalized
-> request path as is: case-sensitive, and a trailing slash is significant, so
-> `/admin` does not cover `/admin/` or `/Admin`. There is no folding option.
->
-> - Backend treats `/admin/` like `/admin`: list both in `paths`.
-> - Backend ignores case in paths: an exact trigger cannot cover every spelling.
->   Do not rely on a guard there; restrict the host with an access list or
->   enforce the rule in the backend.
+<span id="guard-path-matching"></span>
+
+**Path matching.** A guard holds only when it is at least as wide as the
+backend's own routing. The default is exact: many backends also serve
+`/login` as `/login/` or `/Login`, and an exact trigger lets those through.
+
+| Request path | `exact` | `trailing-slash` | `prefix` |
+|---|---|---|---|
+| `/login` | match | match | match |
+| `/login/` | | match | match |
+| `/login/x` | | | match |
+| `/loginx` | | | |
+| `/LOGIN` | with `caseInsensitive` | with `caseInsensitive` | with `caseInsensitive` |
+| `/login%2F` (read as `/login/`) | | match | match |
+| `/login%2Fx` (read as `/login/x`) | | | match |
+| `/login%252Fx` | | | |
+| `/login/.`, `/x/../login` (read as `/login`) | match | match | match |
+
+(One trigger with `paths: [/login]`; an empty cell means no match.)
+
+- **What is compared is what is forwarded.** Percent-encoding is decoded once and dot segments and repeated slashes are resolved before matching, and the upstream receives that same path. An encoded slash is therefore an ordinary slash, to the guard and to the backend.
+- **Double encoding.** `%252F` is data to gpm and is forwarded as it came. A backend that decodes twice would read a slash; use `prefix` on the parent path, or an access list, for one.
+- **`prefix`** matches on a segment boundary, the rule [`locations`](proxy-host.md) use. `/` covers every path.
+- **`caseInsensitive`** folds Unicode letters too, and covers `paths` only, never `queryEquals`. It maps one letter to one letter: a backend that upper-cases with full Unicode mappings (sharp s, `%C3%9F`, to `SS`; the ligature `%EF%AC%81` to `FI`) can serve a spelling the guard does not match, so list such spellings in `paths` or use an access list.
 
 > **`queryEquals` and `;`.** A guard carrying any `queryEquals` trigger rejects a
 > request whose raw query string contains a `;`, with **400** (before the
@@ -317,7 +343,7 @@ rewrite:
 | <span id="middleware-rate-limit-window"></span>  `window` | string | none | with `requests` | Go duration string (`"1s"`, `"10s"`, `"1m"`, `"1h"`, ...) the `requests` count applies over. |
 | <span id="middleware-rate-limit-requests-per-second"></span>  `requestsPerSecond` | float | none | one of | Legacy shorthand, `> 0`, equivalent to `requests: <value>` with `window: "1s"`. Kept for backward compatibility; new configs should prefer `requests`/`window`. Mutually exclusive with them. |
 | <span id="middleware-rate-limit-burst"></span>  `burst` | int | `ceil(requests)` | no | Token-bucket capacity: how far above the steady rate a short spike may go. |
-| <span id="middleware-rate-limit-allow-from"></span>  `allowFrom` | []string | none | no | CIDRs, IPs or `@<access-list>` references exempt from rate limiting entirely (no token consumed, no `429`) compared against the derived client IP. `@name` exempts a client only when the first rule of access list `name` that matches it is an allow rule (`cidr` or fetched `source` set) without `paths`, evaluated per request like the list's own gate: a client a `deny` rule above that allow rule matches stays limited, and a path-scoped allow rule, the `defaultAction` and the `geo` rules exempt nobody. The list must exist, and a `disabled` list exempts nobody. See [Which IP `allowFrom` compares](../../concepts/request-pipeline.md#which-ip-allowfrom-compares). |
+| <span id="middleware-rate-limit-allow-from"></span>  `allowFrom` | []string | none | no | CIDRs, IPs or `@<access-list>` references exempt from rate limiting entirely (no token consumed, no `429`) compared against the derived client IP. `@name` exempts a client only when the first rule of access list `name` that matches it is an allow rule (`cidr` or fetched `source` set) without `paths`, evaluated per request like the list's own gate: a client a `deny` rule above that allow rule matches stays limited, and a path-scoped allow rule, the `defaultAction` and the `geo` rules exempt nobody. A list with `geo` rules exempts nobody while no GeoIP database is loaded, because it then denies everyone. The list must exist, and a `disabled` list exempts nobody. See [Which IP `allowFrom` compares](../../concepts/request-pipeline.md#which-ip-allowfrom-compares). |
 | <span id="middleware-rate-limit-block-for"></span>  `blockFor` | string | none | no | Go duration. Adds a fixed lockout on top of the bucket, see below. Omitted means the token bucket alone governs. |
 | <span id="middleware-rate-limit-block-backoff"></span>  `blockBackoff` | number | none | no | Multiplier greater than 1. Each block a client earns after its previous block ended lasts this many times longer than the last, up to `blockMax`. Requires `blockFor`. |
 | <span id="middleware-rate-limit-block-max"></span>  `blockMax` | string | `24h` | no | Go duration. The longest a backed-off block can grow to. Must be at least `blockFor`. |
@@ -606,7 +632,7 @@ proxy host. For a task walkthrough see [Block scanner paths](../../how-to/block-
 | <span id="middleware-path-block-extensions"></span>  `extensions` | []string | none | one of `extensions`, `names`, `globs` | File extensions **with the leading dot** (`.php`, `.env`, `.tar.gz`). Matches when any path segment ends with one, so `/a.php/extra` is blocked too, and when a segment is the extension alone (`/.env`). At most 256 entries. |
 | <span id="middleware-path-block-names"></span>  `names` | []string | none | one of `extensions`, `names`, `globs` | Whole path segments (`.git`, `wp-admin`, `wp-login.php`). Matches any segment, directories included, at any depth. At most 256 entries. |
 | <span id="middleware-path-block-globs"></span>  `globs` | []string | none | one of `extensions`, `names`, `globs` | `path.Match` patterns over the whole path, tried on the path as it is and on the folded form described below. Each must start with `/`. `*` and `?` never match `/`, `[a-z]` is a class (written in lower case), a backslash quotes the next character. There is no `**`. At most 64 entries, 128 bytes each and 2048 bytes for all globs of one list together. |
-| <span id="middleware-path-block-allow-from"></span>  `allowFrom` | []string | none | no | Clients the block does not apply to: CIDRs, bare IPs and `@<access-list>` references. `@name` exempts a client only when the first rule of access list `name` that matches it is an allow rule (`cidr` or fetched `source` set) without `paths`, evaluated per request like the list's own gate: a client a `deny` rule above that allow rule matches stays blocked, and a path-scoped rule, the `defaultAction` and the `geo` rules exempt nobody. The list must exist, and a `disabled` list exempts nobody. See [Which IP `allowFrom` compares](../../concepts/request-pipeline.md#which-ip-allowfrom-compares). |
+| <span id="middleware-path-block-allow-from"></span>  `allowFrom` | []string | none | no | Clients the block does not apply to: CIDRs, bare IPs and `@<access-list>` references. `@name` exempts a client only when the first rule of access list `name` that matches it is an allow rule (`cidr` or fetched `source` set) without `paths`, evaluated per request like the list's own gate: a client a `deny` rule above that allow rule matches stays blocked, and a path-scoped rule, the `defaultAction` and the `geo` rules exempt nobody. A list with `geo` rules exempts nobody while no GeoIP database is loaded, because it then denies everyone. The list must exist, and a `disabled` list exempts nobody. See [Which IP `allowFrom` compares](../../concepts/request-pipeline.md#which-ip-allowfrom-compares). |
 | <span id="middleware-path-block-deny-status"></span>  `denyStatus` | int | `404` | no | Status of a blocked request: `400` to `599` when set, and unset or `0` means `404`. The default answers like a path that does not exist. |
 | <span id="middleware-path-block-deny-with"></span>  `denyWith` | string | `error-page` | no | `error-page` renders the host's custom error page for the status when one exists; `plain` always writes the bare status text. |
 

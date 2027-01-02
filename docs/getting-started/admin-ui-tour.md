@@ -177,6 +177,11 @@ full editor instead** controls.
   next attempt, point at the field and switch to its tab.
 - **Delete** asks in a dialog that names the hosts still using the object; a
   refused delete stays on screen with the reason.
+- **Access log redaction**, on the Access tab, lists path prefixes whose
+  remainder stays out of the access log
+  ([`accessLog.redactPaths`](../reference/config/proxy-host.md#access-log-redaction-accesslog)).
+  For hosts that discovery derives, the same field is on the discovery template
+  and on each profile, under Integrations.
 
 ![Clone dialog asking for the copy's name](../assets/ui/clone-dialog.png)
 
@@ -262,13 +267,16 @@ Every list has the same filter box.
   `status` (a code or a class such as `4xx`), `client`, `country` (with a
   GeoIP database loaded), `source` (`internal` for private, loopback,
   link-local and configured internal-network clients, else `external`; the
-  same split as the Analytics Source filter) and `slow:yes` (requests over one
-  second).
+  same split as the Analytics Source filter), `deny` (the tier that refused the
+  request), `cutshort:yes` (responses that ended early) and `slow:yes` (requests
+  over one second).
 - With `GPM_GEOIP_DB` set, a **Country** column shows the client's ISO code
   (private and unknown addresses stay blank); the CSV export gains the same
   column and the JSON log line a `country` field.
 - A request that an access-control tier refused carries the reason in a `deny` field on the JSON log line and on each `GET /api/logs` entry (omitted when nothing refused it). The reasons are the denial reasons listed under [`gpm_denials_total`](../reference/metrics.md).
 - Status `499` means the client closed the request before the upstream answered: nothing was sent, and it is not an upstream error ([details](../concepts/request-pipeline.md#when-the-client-goes-away-first-499)). It sorts and filters with `4xx`.
+- `cutShort: true` on the JSON log line and on a `GET /api/logs` entry (omitted otherwise) means the response ended early because the client left or the upstream broke off ([details](../concepts/request-pipeline.md#responses-cut-short)). The row shows a **cut short** badge beside the status, and the CSV export has a `cutShort` column.
+- The full path of each request is recorded, except behind the prefixes a host lists in [`accessLog.redactPaths`](../reference/config/proxy-host.md#access-log-redaction-accesslog): use it for applications that carry a secret in the path.
 - Host, path, client and country cells copy on hover: a small copy button
   appears on the row; a path with control characters is copied percent-encoded.
 - `client` matches by address: a CIDR (`client:10.0.0.0/8`,
@@ -352,22 +360,86 @@ own; **Renew now** forces it.
   any (ACME), and the config file path; a new certificate shows New and the
   path its first save writes.
 
+### Hidden certificate text
+
+Certificate text that is already stored is hidden until you ask for it, so it
+does not fill the page or end up in a screenshot by accident.
+
+| Place | Hidden |
+|---|---|
+| Client CA editor | **CA certificate (PEM)** (`caPEM`) and the inline **CRL (PEM)** (`crlPEM`) |
+| Certificate editor and wizard | **CA bundle** (`acme.caBundle`), and the same value in the wizard's Review YAML |
+| History | Certificate text in a **Changes** or **Compare** diff |
+
+| Button | Does |
+|---|---|
+| **Show** / **Hide** | Puts the text in place, and takes it away again. The view starts hidden each time it is opened |
+| **Replace** | Opens an empty field for the new text, without showing the old one |
+| **Keep stored text** | Undoes a **Replace** or an edit |
+
+- **What stays visible.** The number of PEM blocks and their size, and a
+  `${FILE:...}` or `${ENV:...}` placeholder, which is not certificate text.
+- **Saving.** A save sends the stored text back unchanged, hidden or shown. A
+  field left empty after **Replace** removes an optional value; the CA
+  certificate is required, so there the save is refused.
+- **Diffs.** A changed certificate still shows as a removed and an added line.
+  The `BEGIN` and `END` lines around it did not change, so they stay outside
+  that pair:
+
+    ```diff
+     caPEM: |
+         <certificate text hidden: part of a block, 27 bytes>
+    -    <certificate text hidden: part of a block, 1.1 KiB>
+    +    <certificate text hidden: part of a block, 1.1 KiB>
+         <certificate text hidden: part of a block, 25 bytes>
+    ```
+
+- **Inside a value.** A diff can start in the middle of a value. In the file of a
+  client CA or a certificate, every line that is not a key, a list item or a
+  comment is then hidden. Long file paths, `directoryURL` and an EAB `kid` stay
+  visible. In the files of other objects, lines of 40 or more
+  base64 characters read `<long encoded text hidden: 3 lines, 194 bytes>`.
+- **What a diff can still show.** The cases left are ones gpm never writes itself:
+
+    | Where | What shows |
+    |---|---|
+    | A hand-written `crlPEM` whose lines look like YAML keys, list items or comments, when the diff starts inside it | Up to 39 characters of each such line; up to 600 where the line reads like one of the keys named above |
+    | Certificate text pasted into another kind of object, when the diff shows neither `BEGIN` nor `END` | A block's last line, or every line of a block wrapped at under 40 characters |
+    | The same without any marker, under a key the diff shows | The text |
+
+- **Display only.** This is not an access control: the API returns the text to
+  every client that may read the object, and **Copy** on the Review step copies
+  the whole document. Private keys are different: the server never returns them
+  (they read `***`).
+
 ## Settings and history
 
 ![Settings, General tab](../assets/ui/settings.png)
 
-Settings are four tabs in the title band over one object; any tab's Save commits the whole thing.
-Integrations is tabbed the same way, one tab per outbound system.
-API Tokens: **Edit** on a token changes its scopes and expiry in place; the
-secret keeps working, and only **Rotate** mints a new one. **All reads** is
-what lets a token read the access log, analytics, health, the history list and
-the whole-config read (which lists API tokens, never their secrets); the
-per-subject read boxes do not.
-History lists every commit with its author. **Changes** on a commit opens
-every file it touched as a diff; tick **Compare** on two commits to see
-everything that changed between them, oldest to newest. Revert the whole
-config or one object from the same row; Backup and Restore live on the same
-page.
+- **Settings** are four tabs in the title band over one object; any tab's Save
+  commits the whole thing.
+
+    | Tab | Holds, among others |
+    |---|---|
+    | General | The instance, admin sign-in, the front door, trusted proxies, the fleet path block list, [request limits](../reference/config/settings/request-limits.md), analytics |
+    | Response headers | Security headers, the headers stripped from upstream responses, and the [client identity headers](../reference/config/settings/security-headers.md#settings-strip-identity-headers) stripped from requests |
+    | Advanced | PROXY protocol, the discovery prefix, metrics, high availability |
+    | Operations | Fleet-wide maintenance, revoking SSO sessions |
+
+- **Integrations** is tabbed the same way, one tab per outbound system. On the
+  DNS sync tab, **Pinned certificate SHA-256** is greyed out while the Pi-hole
+  URL is an `http://` one ([how-to](../how-to/pihole-certificate-pin.md)).
+- **API Tokens.** **Edit** on a token changes its scopes and expiry in place;
+  the secret keeps working, and only **Rotate** mints a new one. **All reads** is
+  what lets a token read the access log, analytics, health, the history list and
+  the whole-config read (which lists API tokens, never their secrets); the
+  per-subject read boxes do not.
+- **History** lists every commit with its author. **Changes** on a commit opens
+  every file it touched as a diff; tick **Compare** on two commits to see
+  everything that changed between them, oldest to newest.
+- **Revert** the whole config or one object from the same row; Backup and Restore
+  live on the same page. A refused revert or restore stays on screen with the
+  reason.
 
 ![History with backup, restore and revert](../assets/ui/history.png)
 

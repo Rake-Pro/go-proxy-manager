@@ -215,7 +215,7 @@ func TestStaticBundleEitherOrSaveIsNonDestructive(t *testing.T) {
 	// to the wrong field - a bug that matching on the call alone would wave
 	// through. Missing or transposing any of these four is the wipe bug.
 	for _, want := range []string{
-		"[inline, file] = resolvePair($('#ed-crlpem').value.trim(), o.crlFile || '');",
+		"[inline, file] = resolvePair(caBundleValue(crlCtl.text(), o.crlPEM), o.crlFile || '');",
 		"[file, inline] = resolvePair($('#ed-crlfile').value.trim(), o.crlPEM || '');",
 		"[keyPEM, keyFile] = resolvePair($('#ed-cakeypem').value.trim(), o.caKeyFile || '');",
 		"[keyFile, keyPEM] = resolvePair($('#ed-cakeyfile').value.trim(), o.caKeyPEM || '');",
@@ -225,6 +225,10 @@ func TestStaticBundleEitherOrSaveIsNonDestructive(t *testing.T) {
 		}
 	}
 	// crlPolicy rides on whichever side survived, so a toggle cannot orphan it.
+	// An explicit fail-closed looks like the default in the select and is kept.
+	if !strings.Contains(js, "const policy = $('#ed-crlpolicy').value || (o.crlPolicy === 'fail-closed' ? 'fail-closed' : '');") {
+		t.Error("a stored crlPolicy: fail-closed is dropped by an unedited save")
+	}
 	if !strings.Contains(js, "if (policy && (file || inline)) body.crlPolicy = policy;") {
 		t.Error("crlPolicy is no longer preserved whenever a CRL source survives")
 	}

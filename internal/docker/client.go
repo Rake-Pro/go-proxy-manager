@@ -29,14 +29,15 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"os"
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
+
+	"github.com/Rake-Pro/go-proxy-manager/internal/model"
+	"github.com/Rake-Pro/go-proxy-manager/internal/netguard"
 )
 
 const (
@@ -162,7 +163,7 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	case cfg.Host != "":
 		u, err := url.Parse(cfg.Host)
 		if err != nil || u.Host == "" {
-			return nil, fmt.Errorf("docker: host must be an absolute tcp:// or https:// URL, got %q", cfg.Host)
+			return nil, fmt.Errorf("docker: host must be an absolute tcp:// or https:// URL, got %q", model.RedactURL(cfg.Host))
 		}
 		scheme := u.Scheme
 		switch scheme {
@@ -240,31 +241,8 @@ func clientTLS(cfg ClientConfig) (*tls.Config, error) {
 	return out, nil
 }
 
-func refuseLinkLocal(network, address string, _ syscall.RawConn) error {
-	if strings.HasPrefix(network, "unix") {
-		return nil // a socket path, not a network address
-	}
-	host, _, err := net.SplitHostPort(address)
-	if err != nil {
-		host = address
-	} else if host == "" {
-		return nil // ":port": net dials the local system
-	}
-	// Control sees the resolved destination, an IP literal. A zone is dropped
-	// before parsing, since netip refuses one on an IPv4 address and an
-	// IPv4-mapped literal with a zone arrives as "169.254.169.254%eth0". What
-	// still does not parse is refused: the guard never lets through an address
-	// it cannot read.
-	bare, _, _ := strings.Cut(host, "%")
-	ip, err := netip.ParseAddr(bare)
-	if err != nil {
-		return fmt.Errorf("docker: destination %q is not an IP address; refused", host)
-	}
-	if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
-		return fmt.Errorf("docker: link-local destination %s refused", host)
-	}
-	return nil
-}
+// refuseLinkLocal is the shared connect-time link-local guard (netguard).
+var refuseLinkLocal = netguard.Control("docker")
 
 // versionInfo is the subset of GET /version discovery negotiates on.
 type versionInfo struct {

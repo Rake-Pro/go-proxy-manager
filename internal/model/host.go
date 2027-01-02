@@ -3,6 +3,7 @@ package model
 import (
 	"encoding/json"
 	"fmt"
+	"path"
 	"regexp"
 	"slices"
 	"strings"
@@ -398,6 +399,65 @@ func (t *HostTimeouts) validate() error {
 	return nil
 }
 
+// HostAccessLog sets what the request records of one proxy host may contain.
+// Whether requests are recorded at all is the instance-wide access log switch.
+type HostAccessLog struct {
+	// RedactPaths lists path prefixes whose remainder is replaced by a fixed
+	// marker before the path is stored or logged anywhere: "/api/webhook/"
+	// records "/api/webhook/<redacted>". A prefix matches on a segment boundary
+	// ("/api/webhook" and "/api/webhook/" are the same entry and never match
+	// "/api/webhooks"), without regard to letter case, against the decoded and
+	// cleaned path the client sent. Below a location with stripPrefix an entry
+	// also matches behind the location's path. At most MaxRedactPaths entries of
+	// MaxRedactPathLen bytes. Empty (the default) redacts nothing.
+	RedactPaths []string `json:"redactPaths,omitempty" yaml:"redactPaths,omitempty"`
+}
+
+// Bounds of accessLog.redactPaths. Every recorded request is compared with each
+// entry of its host.
+const (
+	MaxRedactPaths   = 64
+	MaxRedactPathLen = 256
+)
+
+// Clone copies the block, so a host derived from a discovery template shares
+// no list with the settings object. nil stays nil.
+func (a *HostAccessLog) Clone() *HostAccessLog {
+	if a == nil {
+		return nil
+	}
+	return &HostAccessLog{RedactPaths: append([]string(nil), a.RedactPaths...)}
+}
+
+// validate refuses, besides an empty prefix and one without a leading slash,
+// every form that could never match the decoded and cleaned path it is compared
+// with: such an entry would leave the secret in the log without a word.
+func (a *HostAccessLog) validate() error {
+	if a == nil {
+		return nil
+	}
+	if n := len(a.RedactPaths); n > MaxRedactPaths {
+		return fmt.Errorf("accessLog.redactPaths: at most %d entries, got %d", MaxRedactPaths, n)
+	}
+	for i, p := range a.RedactPaths {
+		switch {
+		case len(p) > MaxRedactPathLen:
+			return fmt.Errorf("accessLog.redactPaths[%d]: must be at most %d bytes, got %d", i, MaxRedactPathLen, len(p))
+		case p == "":
+			return fmt.Errorf("accessLog.redactPaths[%d]: must not be empty", i)
+		case p[0] != '/':
+			return fmt.Errorf("accessLog.redactPaths[%d]: must start with \"/\", got %q", i, p)
+		case strings.TrimSpace(p) != p:
+			return fmt.Errorf("accessLog.redactPaths[%d]: must not end in white space, got %q", i, p)
+		case strings.ContainsAny(p, "?#%\\;"):
+			return fmt.Errorf("accessLog.redactPaths[%d]: must be a plain path prefix without \"?\", \"#\", \"%%\", \"\\\" or \";\" (it is compared with the decoded path), got %q", i, p)
+		case strings.Contains(p, "//") || (p != "/" && path.Clean(p) != strings.TrimSuffix(p, "/")):
+			return fmt.Errorf("accessLog.redactPaths[%d]: must not contain \"//\", \".\" or \"..\" segments, got %q", i, p)
+		}
+	}
+	return nil
+}
+
 // Location is a path-scoped override within a proxy host. Locations carry their
 // own upstream (a single backend OR an upstream-group reference; at most one)
 // and their own ordered middleware/access-list references, so per-location auth
@@ -615,6 +675,10 @@ type ProxyHost struct {
 	// location references, which always applies.
 	PathBlock string `json:"pathBlock,omitempty" yaml:"pathBlock,omitempty"`
 
+	// AccessLog sets what this host's request records may contain (see
+	// HostAccessLog). nil (default) records the request path as it is.
+	AccessLog *HostAccessLog `json:"accessLog,omitempty" yaml:"accessLog,omitempty"`
+
 	// TrustedProxies REPLACES settings.trustedProxies for this host (it does not
 	// merge): the L7 proxies whose X-Forwarded-For gpm believes when it derives
 	// this host's client IP.
@@ -673,6 +737,9 @@ func (h ProxyHost) Validate() error {
 		return fmt.Errorf("proxy host %q: %w", h.Name, err)
 	}
 	if err := validatePathBlockSwitch(h.PathBlock); err != nil {
+		return fmt.Errorf("proxy host %q: %w", h.Name, err)
+	}
+	if err := h.AccessLog.validate(); err != nil {
 		return fmt.Errorf("proxy host %q: %w", h.Name, err)
 	}
 	if h.TrustedProxies != nil {
@@ -932,6 +999,10 @@ type StreamHost struct {
 	// (IPv6 by /56, as the UDP per-source session cap) may hold to this host; a
 	// connection over the cap is closed before the backend is dialled. 0: no cap.
 	MaxConnsPerSource int `json:"maxConnsPerSource,omitempty" yaml:"maxConnsPerSource,omitempty"`
+	// MaxConns (TCP only) caps the open connections to this host from all
+	// clients together; a connection over the cap is closed before a TLS
+	// handshake or a backend dial. 0: no cap.
+	MaxConns int `json:"maxConns,omitempty" yaml:"maxConns,omitempty"`
 	// NewSessionsPerMinute (UDP only) caps how many new sessions one client
 	// address (IPv6 by /56) may open per minute, with a burst of the same size;
 	// a packet that would open one over the limit is dropped before the backend
@@ -969,6 +1040,12 @@ func (h StreamHost) Validate() error {
 	}
 	if h.MaxConnsPerSource < 0 {
 		return fmt.Errorf("stream host %q: maxConnsPerSource: must be >= 0, got %d", h.Name, h.MaxConnsPerSource)
+	}
+	if h.MaxConns < 0 {
+		return fmt.Errorf("stream host %q: maxConns: must be >= 0, got %d", h.Name, h.MaxConns)
+	}
+	if h.Protocol == "udp" && h.MaxConns != 0 {
+		return fmt.Errorf("stream host %q: maxConns applies to TCP only; protocol is udp (see newSessionsPerMinute for UDP)", h.Name)
 	}
 	if h.Protocol == "udp" && (h.IdleTimeout != "" || h.MaxConnsPerSource != 0) {
 		return fmt.Errorf("stream host %q: idleTimeout and maxConnsPerSource apply to TCP only; protocol is udp (see newSessionsPerMinute for UDP)", h.Name)

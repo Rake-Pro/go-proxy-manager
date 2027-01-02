@@ -609,7 +609,7 @@ func (b *bouncer) streamVerdict(ctx context.Context, ip net.IP) (bool, string, e
 				bg, cancel := context.WithTimeout(context.Background(), b.timeout)
 				defer cancel()
 				if err := b.pullStream(bg, false); err != nil {
-					log.Warn().Str("middleware", b.name).Err(err).
+					log.Warn().Str("middleware", b.name).Err(model.RedactURLError(err)).
 						Msg("bouncer: crowdsec stream refresh failed; serving the previous decision set")
 					// Back off one interval rather than retrying on every request.
 					s.mu.Lock()
@@ -790,6 +790,12 @@ func (b *bouncer) httpVerdict(r *http.Request, ip net.IP) (bool, error) {
 
 		resp, err := b.client.Do(req)
 		if err != nil {
+			// The caller logs this error, and url.Error spells out the lookup
+			// URL, which carries the request's path.
+			var ue *url.Error
+			if errors.As(model.RedactURLError(err), &ue) {
+				err = ue.Err
+			}
 			return false, "", err
 		}
 		defer drainClose(resp.Body)
@@ -848,7 +854,7 @@ func bouncerHandler(b *bouncer, hostName string, ipOf func(*http.Request) net.IP
 					ttl = 0
 				}
 				log.Warn().Str("middleware", b.name).Str("host", hostName).Str("client", key).
-					Bool("failOpen", b.failOpen).Err(err).Msg("bouncer: verdict unavailable, applying onError policy")
+					Bool("failOpen", b.failOpen).Err(model.RedactURLError(err)).Msg("bouncer: verdict unavailable, applying onError policy")
 			}
 			b.cache.put(key, deny, scenario, ttl)
 		}

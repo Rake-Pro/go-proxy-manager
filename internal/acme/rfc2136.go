@@ -475,7 +475,7 @@ func (s *RFC2136Solver) exchangeTCP(ctx context.Context, msg []byte) ([]byte, er
 }
 
 func (s *RFC2136Solver) dial(ctx context.Context, network string) (net.Conn, error) {
-	d := net.Dialer{Timeout: s.timeout}
+	d := net.Dialer{Timeout: s.timeout, Control: refuseLinkLocal}
 	conn, err := d.DialContext(ctx, network, s.server)
 	if err != nil {
 		return nil, fmt.Errorf("rfc2136: dial %s %s: %w", network, s.server, err)

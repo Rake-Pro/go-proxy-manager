@@ -329,6 +329,7 @@ func TestDeriveInheritsResponseHeaderFields(t *testing.T) {
 	conf := testConf(func(s *model.Settings) {
 		s.DockerDiscovery.Template.StripResponseHeaders = []string{"Server"}
 		s.DockerDiscovery.Template.PathBlock = model.PathBlockOff
+		s.DockerDiscovery.Template.AccessLog = &model.HostAccessLog{RedactPaths: []string{"/api/webhook/"}}
 		s.DockerDiscovery.Template.SecurityHeaders = map[string]model.SecurityHeaderValue{
 			"X-Content-Type-Options": {Value: "nosniff"},
 		}
@@ -342,6 +343,9 @@ func TestDeriveInheritsResponseHeaderFields(t *testing.T) {
 	}
 	if host.PathBlock != model.PathBlockOff {
 		t.Errorf("pathBlock = %q, want the template's", host.PathBlock)
+	}
+	if host.AccessLog == nil || strings.Join(host.AccessLog.RedactPaths, ",") != "/api/webhook/" {
+		t.Errorf("accessLog = %+v, want the template's", host.AccessLog)
 	}
 	if got := host.SecurityHeaders["X-Content-Type-Options"].Value; got != "nosniff" {
 		t.Errorf("securityHeaders X-Content-Type-Options = %q, want the template's", got)

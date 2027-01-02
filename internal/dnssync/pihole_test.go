@@ -968,6 +968,11 @@ func TestPiholePlaintextURLWarnsOnce(t *testing.T) {
 		"https://192.0.2.10":         false,
 		"http://127.0.0.1:8080":      false,
 		"http://localhost":           false,
+		"http://LOCALHOST.:8080":     false,
+		"http://:8080":               false,
+		"http://0.0.0.0":             false,
+		"http://[::]":                false,
+		"http://localhost.lan":       true,
 		"http://[::1]:8080":          false,
 		"http://[::ffff:127.0.0.1]/": false,
 	} {

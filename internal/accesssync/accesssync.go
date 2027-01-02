@@ -31,6 +31,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"sort"
 	"strings"
@@ -39,6 +40,7 @@ import (
 	"time"
 
 	"github.com/Rake-Pro/go-proxy-manager/internal/model"
+	"github.com/Rake-Pro/go-proxy-manager/internal/netguard"
 	"github.com/rs/zerolog/log"
 )
 
@@ -172,20 +174,23 @@ func New(load func(context.Context) (model.Config, model.Settings, error), ledge
 // public monitoring feed, and never a legitimate place to FETCH one from. One
 // table serves both jobs: the SSRF guard (refuseInternalDest, which decides
 // where gpm will connect) and the entry filter (RefuseEntry, which decides what
-// a feed may contain). They are the same question asked in two directions, and
-// keeping two lists in step by hand is how one of them ends up short.
+// a feed may contain, and adds entryOnlyRanges). Keeping two lists in step by
+// hand is how one of them ends up short.
 //
 // net.IP's own predicates cover loopback, link-local, ULA, multicast, RFC1918
 // and the unspecified address (see isNonPublic); these are the blocks they miss.
-// Documentation/TEST-NET ranges are deliberately NOT listed: they are harmless in
-// a feed and are what the tests use.
+// Documentation ranges (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24) are
+// deliberately NOT listed: no host answers there, and they are what the tests
+// use. The rest of the IANA special-purpose registry is globally reachable
+// anycast (AS112, AMT) or the retired 6to4 relay prefix 192.88.99.0/24.
 var nonPublicRanges = func() []*net.IPNet {
 	var out []*net.IPNet
 	for _, c := range []string{
+		"0.0.0.0/8",     // RFC 791 "this network" - never a destination, 0.0.0.0 is the local host
 		"100.64.0.0/10", // RFC 6598 CGNAT - shared space, routable on a LAN
 		"192.0.0.0/24",  // RFC 6890 IETF protocol assignments
 		"198.18.0.0/15", // RFC 2544 benchmarking
-		"64:ff9b::/96",  // RFC 6052 NAT64 - an internal v4 address in v6 clothes
+		"240.0.0.0/4",   // RFC 1112 reserved, with 255.255.255.255 (limited broadcast)
 	} {
 		if _, n, err := net.ParseCIDR(c); err == nil {
 			out = append(out, n)
@@ -214,12 +219,51 @@ var predicateRanges = func() []*net.IPNet {
 	return out
 }()
 
+// entryOnlyRanges are the prefixes a translator writes IPv4 addresses into.
+// They are refused in a feed, whatever they embed: such an address names a host
+// inside one site and is never in a published list. As a destination they are
+// not refused as such: that is one address, judged by the IPv4 address it
+// embeds (isNonPublic). 6to4 needs no entry here: RefuseEntry judges a 6to4
+// network by its first address, and minEntryBitsV6 leaves none wide enough to
+// start public and reach a non-public range (TestRefuseEntry6to4).
+var entryOnlyRanges = func() []*net.IPNet {
+	var out []*net.IPNet
+	for _, c := range []string{
+		"::/96",           // IPv4-compatible
+		"::ffff:0:0:0/96", // IPv4-translated
+		"64:ff9b::/96",    // RFC 6052 NAT64
+		"64:ff9b:1::/48",  // RFC 8215 local-use NAT64
+	} {
+		if _, n, err := net.ParseCIDR(c); err == nil {
+			out = append(out, n)
+		}
+	}
+	return out
+}()
+
 // isNonPublic reports whether ip is in a range no public feed and no public
-// endpoint ever legitimately uses.
+// endpoint ever legitimately uses, or an IPv6 address that embeds such an IPv4
+// address in any reading (NAT64, 6to4 and the like; see
+// netguard.EmbeddedIPv4). An IPv6 address embedding a public one is public:
+// that is how a host behind NAT64 reaches an IPv4-only feed.
 func isNonPublic(ip net.IP) bool {
-	if ip == nil {
+	a, ok := netip.AddrFromSlice(ip)
+	if !ok || inNonPublicRange(ip) {
 		return true
 	}
+	embedded, ok := netguard.EmbeddedIPv4(a)
+	if !ok {
+		return true
+	}
+	for _, v4 := range embedded {
+		if inNonPublicRange(v4.AsSlice()) {
+			return true
+		}
+	}
+	return false
+}
+
+func inNonPublicRange(ip net.IP) bool {
 	if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
 		ip.IsInterfaceLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() || ip.IsPrivate() {
 		return true
@@ -289,7 +333,7 @@ func RefuseEntry(n *net.IPNet) error {
 		return fmt.Errorf("%s is broader than the /%d limit for this family", n, min)
 	}
 	nonPublic := isNonPublic(n.IP)
-	for _, set := range [][]*net.IPNet{predicateRanges, nonPublicRanges} {
+	for _, set := range [][]*net.IPNet{predicateRanges, nonPublicRanges, entryOnlyRanges} {
 		for _, r := range set {
 			// Two prefixes overlap exactly when one contains the other's
 			// network address.
@@ -750,20 +794,20 @@ func (s *Syncer) setStatus(st Status) {
 func (s *Syncer) fetch(ctx context.Context, src model.AccessListSource) ([]string, error) {
 	u, err := url.Parse(src.URL)
 	if err != nil || u.Scheme != "https" || u.Host == "" {
-		return nil, fmt.Errorf("source url must be an absolute https URL, got %q", src.URL)
+		return nil, fmt.Errorf("source url must be an absolute https URL, got %q", model.RedactURL(src.URL))
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, src.URL, nil)
 	if err != nil {
-		return nil, err
+		return nil, model.RedactURLError(err)
 	}
 	req.Header.Set("Accept", "text/plain")
 	resp, err := s.client.Do(req)
 	if err != nil {
 		// The *url.Error text repeats the full source URL, whose query may
-		// carry a token; the log line and status keep only the cause.
+		// carry a token; the log line and status keep the host and the cause.
 		var ue *url.Error
-		if errors.As(err, &ue) {
-			return nil, fmt.Errorf("fetch from %s: %w", u.Host, ue.Err)
+		if errors.As(model.RedactURLError(err), &ue) {
+			return nil, fmt.Errorf("fetch from %s: %w", ue.URL, ue.Err)
 		}
 		return nil, err
 	}
@@ -791,13 +835,11 @@ func (s *Syncer) fetch(ctx context.Context, src model.AccessListSource) ([]strin
 }
 
 // sourceHost is the host part of a source URL, for log lines: the path and
-// query of a feed URL may carry a token.
+// query of a feed URL may carry a token. It is empty when the URL's host is not
+// certain (model.URLHost).
 func sourceHost(raw string) string {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return ""
-	}
-	return u.Host
+	host, _ := model.URLHost(raw)
+	return host
 }
 
 // entryNets parses parseEntries' normalised CIDR strings.

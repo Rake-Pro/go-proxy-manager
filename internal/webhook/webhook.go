@@ -19,15 +19,14 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"strconv"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
 
 	"github.com/Rake-Pro/go-proxy-manager/internal/model"
+	"github.com/Rake-Pro/go-proxy-manager/internal/netguard"
 	"github.com/rs/zerolog/log"
 )
 
@@ -116,31 +115,16 @@ func NewSecureClient(timeout time.Duration) *http.Client {
 // refuseLinkLocal is a dialer Control hook rejecting link-local destinations.
 // Control runs per connection attempt with the RESOLVED address, so the check
 // cannot be dodged by a DNS name (or a rebinding resolver) pointing at the
-// metadata range.
+// metadata range. The rule is the shared one (netguard).
 func refuseLinkLocal(network, address string, _ syscall.RawConn) error {
-	if strings.HasPrefix(network, "unix") {
-		return nil // a socket path, not a network address
+	refused := netguard.CheckDial(network, address)
+	switch {
+	case refused == nil:
+		return nil
+	case refused.Unreadable:
+		return linkLocalRefused{refused.Dest, "unreadable"}
 	}
-	host, _, err := net.SplitHostPort(address)
-	if err != nil {
-		host = address
-	} else if host == "" {
-		return nil // ":port": net dials the local system
-	}
-	// Control sees the resolved destination, an IP literal. A zone is dropped
-	// before parsing, since netip refuses one on an IPv4 address and an
-	// IPv4-mapped literal with a zone arrives as "169.254.169.254%eth0". What
-	// still does not parse is refused: the guard never lets through an address
-	// it cannot read.
-	bare, _, _ := strings.Cut(host, "%")
-	ip, err := netip.ParseAddr(bare)
-	if err != nil {
-		return linkLocalRefused{host, "unreadable"}
-	}
-	if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
-		return linkLocalRefused{host, "link-local"}
-	}
-	return nil
+	return linkLocalRefused{refused.Dest, "link-local"}
 }
 
 // linkLocalRefused is refuseLinkLocal's error, typed so PlaceholderTransportCause
@@ -254,7 +238,7 @@ func (d *Dispatcher) deliver(ctx context.Context, t model.WebhookConfig, body []
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(body))
 	if err != nil {
-		return 0, time.Since(started), fmt.Errorf("build request: %w", err)
+		return 0, time.Since(started), fmt.Errorf("build request: %w", model.RedactURLError(err))
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "go-proxy-manager-webhook")
@@ -285,7 +269,7 @@ func (d *Dispatcher) deliver(ctx context.Context, t model.WebhookConfig, body []
 // stored status, the test result and the log line carry only the cause.
 func TransportCause(err error) error {
 	var ue *url.Error
-	if errors.As(err, &ue) {
+	if errors.As(model.RedactURLError(err), &ue) {
 		return ue.Err
 	}
 	return err

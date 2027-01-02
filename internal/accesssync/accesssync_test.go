@@ -491,16 +491,33 @@ func TestRefuseInternalDest(t *testing.T) {
 		"127.0.0.1:443", "[::1]:443", "10.1.2.3:443", "192.168.1.1:443", "172.16.0.1:443",
 		"169.254.169.254:80", "[fd00::1]:443", "[fe80::1]:443", "224.0.0.1:443", "0.0.0.0:443",
 		// Blocks net.IP's own predicates miss, shared with the entry filter.
-		"100.64.1.1:443",       // CGNAT
-		"192.0.0.8:443",        // IETF protocol assignments
-		"198.18.5.5:443",       // benchmarking
-		"[64:ff9b::a00:1]:443", // NAT64-wrapped 10.0.0.1
+		"100.64.1.1:443", // CGNAT
+		"192.0.0.8:443",  // IETF protocol assignments
+		"198.18.5.5:443", // benchmarking
+		// IPv6 addresses embedding one of the above.
+		"[64:ff9b::a00:1]:443", "[64:ff9b::a9fe:a9fe]:443", "[64:ff9b::7f00:1]:443", // NAT64
+		"[64:ff9b:1::a00:1]:443", "[64:ff9b:1::a9fe:a9fe]:443", "[64:ff9b:1::7f00:1]:443", // local-use NAT64
+		"[64:ff9b:1:a00:0:100::]:443",           // the same under a /48 prefix
+		"[64:ff9b:1:a9fe:1a9:fe08:808:808]:443", // 169.254.169.254, reserved bits set
+		"[64:ff9b:1:a05::808:808]:443",          // 8.8.8.8 or 10.5.0.0
+		"[64:ff9b:1:fffe::203.0.113.10]:443",    // 203.0.113.10 or 255.254.0.0
+		// Special-purpose IPv4 ranges, plain and behind both NAT64 prefixes.
+		"0.1.2.3:443", "[64:ff9b::1:203]:443", "[64:ff9b:1::1:203]:443",
+		"240.0.0.1:443", "[64:ff9b::f000:1]:443", "[64:ff9b:1::f000:1]:443",
+		"255.255.255.255:443", "[64:ff9b::ffff:ffff]:443",
+		"[64:ff9b::6440:1]:443", "[64:ff9b::c000:8]:443", "[64:ff9b::c612:1]:443", "[64:ff9b::e000:1]:443",
+		"[64:ff9b:1::]:443",
+		"[2002:a9fe:a9fe::1]:443", "[2002:a00:1::1]:443", // 6to4
+		"[::a9fe:a9fe]:443", "[::a00:1]:443", // IPv4-compatible
+		"[::ffff:0:a00:1]:443", // IPv4-translated
 	} {
 		if err := refuseInternalDest("tcp", addr, nil); err == nil {
 			t.Fatalf("%s must be refused", addr)
 		}
 	}
-	for _, addr := range []string{"203.0.113.10:443", "[2001:db8::1]:443"} {
+	for _, addr := range []string{"203.0.113.10:443", "[2001:db8::1]:443", "[2002:cb00:710a::1]:443",
+		// A host behind NAT64 reaches an IPv4-only feed through its translator.
+		"[64:ff9b::203.0.113.10]:443", "[64:ff9b:1::203.0.113.10]:443"} {
 		if err := refuseInternalDest("tcp", addr, nil); err != nil {
 			t.Fatalf("%s must be allowed: %v", addr, err)
 		}
@@ -526,6 +543,34 @@ func TestPredicateRangesAreNonPublic(t *testing.T) {
 		if !isNonPublic(r.IP) {
 			t.Errorf("%s is listed as non-public but isNonPublic(%s) is false", r, r.IP)
 		}
+	}
+}
+
+// A 6to4 network is refused when any address in it embeds a non-public IPv4
+// address: for every non-public IPv4 range, its own 6to4 network and the widest
+// one RefuseEntry lets through around it (a /32, so an IPv4 /16).
+func TestRefuseEntry6to4(t *testing.T) {
+	checked := 0
+	for _, set := range [][]*net.IPNet{predicateRanges, nonPublicRanges} {
+		for _, r := range set {
+			ones, bits := r.Mask.Size()
+			if bits != 32 {
+				continue
+			}
+			for _, bits := range []int{max(16+ones, minEntryBitsV6), minEntryBitsV6} {
+				ip := append(net.IP{0x20, 0x02}, r.IP.To4()...)
+				ip = append(ip, make([]byte, 10)...)
+				n := &net.IPNet{IP: ip, Mask: net.CIDRMask(bits, 128)}
+				n.IP = n.IP.Mask(n.Mask)
+				checked++
+				if err := RefuseEntry(n); err == nil {
+					t.Errorf("%s accepted, it covers the 6to4 form of %s", n, r)
+				}
+			}
+		}
+	}
+	if checked < 16 {
+		t.Fatalf("only %d networks checked", checked)
 	}
 }
 
@@ -572,6 +617,19 @@ func TestParseEntries(t *testing.T) {
 		{name: "IETF protocol assignments", body: "192.0.0.8\n", max: 10, wantErr: "not a public address range"},
 		{name: "benchmarking range", body: "198.18.0.0/15\n", max: 10, wantErr: "not a public address range"},
 		{name: "NAT64", body: "64:ff9b::/96\n", max: 10, wantErr: "not a public address range"},
+		{name: "this network", body: "0.1.0.0/16\n", max: 10, wantErr: "not a public address range"},
+		{name: "reserved", body: "240.0.0.0/8\n", max: 10, wantErr: "not a public address range"},
+		{name: "limited broadcast", body: "255.255.255.255\n", max: 10, wantErr: "not a public address range"},
+		// Translated addresses name hosts inside one site: never in a feed, not
+		// even with a public IPv4 address in them.
+		{name: "NAT64 of a public address", body: "64:ff9b::203.0.113.5\n", max: 10, wantErr: "not a public address range"},
+		{name: "local-use NAT64 of a public address", body: "64:ff9b:1::203.0.113.5\n", max: 10, wantErr: "not a public address range"},
+		{name: "IPv4-compatible network starting below 10.0.0.0/8", body: "::800:0/101\n", max: 10, wantErr: "not a public address range"},
+		{name: "IPv4-compatible of a public address", body: "::203.0.113.5\n", max: 10, wantErr: "not a public address range"},
+		{name: "network around the IPv4-compatible range", body: "::/90\n", max: 10, wantErr: "not a public address range"},
+		{name: "IPv4-translated", body: "::ffff:0:203.0.113.5\n", max: 10, wantErr: "not a public address range"},
+		{name: "6to4 of a private address", body: "2002:a00:1::/48\n", max: 10, wantErr: "not a public address range"},
+		{name: "6to4 of a public network", body: "2002:cb00:7100::/40\n", max: 10, want: []string{"2002:cb00:7100::/40"}},
 		{name: "multicast", body: "224.0.0.1\n", max: 10, wantErr: "not a public address range"},
 		{name: "unspecified address", body: "0.0.0.0\n", max: 10, wantErr: "not a public address range"},
 		// An IPv4-mapped prefix matches IPv4 clients, so the IPv4 limits apply.
@@ -1281,5 +1339,22 @@ func TestMaxAgeCommitsOncePerIntervalWithASubSecondClock(t *testing.T) {
 	// One save for the first fetch and at most one per elapsed interval.
 	if _, saves := led.state(); saves > 11 {
 		t.Fatalf("saves = %d over %d polls and 10 intervals, want at most 11", saves, polls)
+	}
+}
+
+// A source URL whose password holds an unescaped "/" is read with a part of the
+// password as the host; neither the error nor the logged host shows it.
+func TestFetchErrorHidesAMisreadHost(t *testing.T) {
+	s := New(nil, &memLedger{}, nil)
+	for _, raw := range []string{"https://usr:p@S3CRET.invalid./q@feed.example.com/x", "https://usr:S3CRET%40feed.example.com/", "ftp://usr:S3CRET@feed.example.com/"} {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel() // nothing is resolved or dialled
+		_, err := s.fetch(ctx, model.AccessListSource{Name: "feed", URL: raw})
+		if err == nil || strings.Contains(err.Error(), "S3CRET") || strings.Contains(err.Error(), "usr") {
+			t.Errorf("fetch(%q) = %v, want an error without the credentials", raw, err)
+		}
+		if host := sourceHost(raw); strings.Contains(host, "S3CRET") {
+			t.Errorf("sourceHost(%q) = %q", raw, host)
+		}
 	}
 }

@@ -27,6 +27,12 @@ type PiholeDNSSync struct {
 	Enabled bool `json:"enabled,omitempty" yaml:"enabled,omitempty"`
 	// URL is the Pi-hole base URL, e.g. http://pihole.lan (no /api suffix).
 	URL string `json:"url,omitempty" yaml:"url,omitempty"`
+	// TLS pins the certificate the Pi-hole serves, with the format and rules of
+	// an upstream's tls (UpstreamTLS): with pins, the connection is accepted if
+	// and only if the server presents one of those certificates. Absent (the
+	// default), the certificate is verified against the system roots. Needs an
+	// https url.
+	TLS UpstreamTLS `json:"tls,omitzero" yaml:"tls,omitempty"`
 	// AppPassword is the Pi-hole application password used for POST /api/auth.
 	// Stored as a ${ENV:...}/${FILE:...} placeholder like every other secret.
 	AppPassword Secret `json:"appPassword,omitempty" yaml:"appPassword,omitempty"`
@@ -67,10 +73,20 @@ type DNSSyncSettings struct {
 // singleton from the object graph, so the reference is resolved (and reported)
 // at reconcile time rather than at settings-write time.
 func (d DNSSyncSettings) Validate() error {
+	// Pins are checked while the backend is off too: they are a trust decision,
+	// not a half-filled draft, and turning the backend on must not surprise.
+	if !d.Pihole.TLS.IsZero() {
+		if u, err := url.Parse(d.Pihole.URL); d.Pihole.URL != "" && (err != nil || u.Scheme != "https") {
+			return fmt.Errorf("dnsSync.pihole.tls.pinnedCertSHA256: a certificate pin needs an https url, got %q", RedactURL(d.Pihole.URL))
+		}
+		if err := d.Pihole.TLS.validate("dnsSync.pihole.tls"); err != nil {
+			return err
+		}
+	}
 	if d.Pihole.Enabled {
 		u, err := url.Parse(d.Pihole.URL)
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-			return fmt.Errorf("dnsSync.pihole.url: must be an absolute http(s) URL, got %q", d.Pihole.URL)
+			return fmt.Errorf("dnsSync.pihole.url: must be an absolute http(s) URL, got %q", RedactURL(d.Pihole.URL))
 		}
 		if d.Pihole.ApexTarget == "" {
 			return fmt.Errorf("dnsSync.pihole.apexTarget: is required when pihole sync is enabled")

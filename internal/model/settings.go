@@ -50,47 +50,72 @@ func adminLoginCapable(idpType string) bool {
 	return false
 }
 
-// ValidateRefs cross-checks adminAuth.providers against the identity providers
+// AdminLoginIssues is what is wrong with the panel's SSO sign-in in a config.
+type AdminLoginIssues struct {
+	// Unresolved has one error per adminAuth.providers entry that names no
+	// identity provider, or one whose type renders no sign-in button.
+	Unresolved []error
+	// Lockout is set when no listed provider can sign anyone in. It says why for
+	// each of them, the unresolved ones included.
+	Lockout error
+}
+
+// AdminLoginIssues checks adminAuth.providers against the identity providers
 // that actually EXIST, and is the anti-lockout guard Validate cannot be: a
 // Settings value on its own knows only that the provider list is non-empty.
 //
-// With ssoOnly the local password form is gone, so the SSO buttons are the only
-// door. LoginOptions renders a button only for a name that resolves to an
-// IdentityProvider of a type in AdminLoginProviderTypes, which means a typo
-// ("authentik" for an object actually named "authentik-oidc") or a forward-auth
-// provider yields a login page with zero buttons and no form - a total lockout
-// recoverable only by editing git and redeploying. Landing the error on the
-// settings write instead is the difference between a typo and an outage.
-//
-// Without ssoOnly the local form remains, so an unresolved name is a dead
-// button rather than a lockout and is left to the operator.
-func (a AdminAuthSettings) ValidateRefs(cfg Config) error {
-	if !a.SSOOnly {
-		return nil
+// It has something to say only while the local password form is off (ssoOnly, or
+// localLoginEnabled: false), which makes the SSO buttons the only door. A
+// provider opens it when AdminLoginError has no objection, the conditions the
+// authenticator itself applies. A total lockout is recoverable only by editing
+// git and redeploying, so landing the error on the write that causes it is the
+// difference between a typo and an outage. With the local form on, an
+// unresolved name is a dead button and is left to the operator.
+func (s Settings) AdminLoginIssues(cfg Config) AdminLoginIssues {
+	a := s.AdminAuth
+	if !a.SSOOnly && a.LocalLoginEnabled {
+		return AdminLoginIssues{}
 	}
-	types := map[string]string{}
+	idps := map[string]IdentityProvider{}
 	for _, p := range cfg.IdentityProviders {
-		types[p.Name] = p.Type
+		idps[p.Name] = p
 	}
-	var errs []error
-	usable := 0
+	var out AdminLoginIssues
+	var reasons []string
+	usable := false
 	for _, name := range a.Providers {
-		t, ok := types[name]
+		p, ok := idps[name]
+		why := ""
 		switch {
 		case !ok:
-			errs = append(errs, fmt.Errorf("adminAuth.providers: names identityProvider %q, which does not exist; with adminAuth.ssoOnly there is no local password form either, so this would leave the login page with no way in at all (fix the name or turn ssoOnly off)", name))
-		case !adminLoginCapable(t):
-			errs = append(errs, fmt.Errorf("adminAuth.providers: names identityProvider %q, whose type is %q; only %s providers render an admin sign-in button (a %q provider gates proxy hosts through an auth middleware instead), so with adminAuth.ssoOnly this would leave the login page with no way in at all", name, t, strings.Join(AdminLoginProviderTypes, ", "), t))
-		default:
-			usable++
+			why = "which does not exist"
+		case !adminLoginCapable(p.Type):
+			why = fmt.Sprintf("whose type is %q; only %s providers sign admins in", p.Type, strings.Join(AdminLoginProviderTypes, ", "))
 		}
+		if why != "" {
+			out.Unresolved = append(out.Unresolved, refError("", "adminAuth", "providers", name, "names identityProvider %q, %s (correct the name or remove it)", name, why))
+		} else if err := p.AdminLoginError(s.ExternalBaseURL); err != nil {
+			why = "but " + err.Error()
+		} else {
+			usable = true
+		}
+		reasons = append(reasons, fmt.Sprintf("identityProvider %q, %s", name, why))
 	}
-	if len(errs) == 0 && usable == 0 {
-		// Reachable only when Providers is empty, which Validate already refuses;
-		// kept so a future caller cannot get a silent pass out of this function.
-		errs = append(errs, errors.New("adminAuth.ssoOnly: needs at least one adminAuth.providers entry that resolves to an "+IdPTypeOIDC+" identity provider"))
+	if usable {
+		return out
 	}
-	return errors.Join(errs...)
+	policy, undo := "adminAuth.ssoOnly", "turn ssoOnly off"
+	if !a.SSOOnly {
+		policy, undo = "adminAuth.localLoginEnabled off", "turn localLoginEnabled on"
+	}
+	if len(reasons) == 0 {
+		reasons = []string{"no identityProvider"} // Validate refuses this one first
+	}
+	// Keyed without an object: the state is one, whichever providers and
+	// whichever policy cause it.
+	out.Lockout = &RefError{Field: "adminAuth", text: fmt.Sprintf("adminAuth.providers: names %s; with %s there is no local password form, so nobody could sign in to the admin panel (fix a provider or %s)",
+		strings.Join(reasons, "; and "), policy, undo)}
+	return out
 }
 
 // WebhookConfig is a single outbound lifecycle webhook: gpm POSTs a small JSON
@@ -279,7 +304,7 @@ func (n NotificationsSettings) validate() error {
 		if !Secret(t.URL).IsPlaceholder() {
 			u, err := url.Parse(t.URL)
 			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-				return fmt.Errorf("notifications.targets: target %q url must be an absolute http(s) URL, got %q", t.Name, t.URL)
+				return fmt.Errorf("notifications.targets: target %q url must be an absolute http(s) URL, got %q", t.Name, RedactURL(t.URL))
 			}
 			if t.Type == NotificationTypeDiscord && !strings.Contains(t.URL, "/api/webhooks/") {
 				return fmt.Errorf("notifications.targets: target %q is a discord target, so its url must contain \"/api/webhooks/\"", t.Name)
@@ -745,6 +770,79 @@ func StripResponseHeaderRefused(name string) bool {
 	return hopByHopHeaders[lk] || unstrippableHeaders[lk]
 }
 
+// MaxStripIdentityHeaders caps settings.stripIdentityHeaders: every name costs
+// a lookup on every request.
+const MaxStripIdentityHeaders = 64
+
+// unstrippableRequestHeaders are request headers stripIdentityHeaders refuses
+// because removing one breaks proxying, or because gpm reads or writes it
+// itself: credentials and cookies (the gates, the admin API and backends read
+// them), body and content negotiation, the CSRF tokens of the admin UI and of
+// Authentik, and the forwarded headers gpm writes. The hop-by-hop set and the
+// unstrippableRequestPrefixes families are refused on top.
+var unstrippableRequestHeaders = map[string]bool{
+	"host":              true,
+	"cookie":            true,
+	"authorization":     true,
+	"accept":            true,
+	"accept-encoding":   true,
+	"expect":            true,
+	"origin":            true,
+	"range":             true,
+	"proxy-connection":  true,
+	"x-csrf-token":      true,
+	"x-authentik-csrf":  true,
+	"x-forwarded-for":   true,
+	"x-forwarded-host":  true,
+	"x-forwarded-proto": true,
+	"x-real-ip":         true,
+}
+
+// unstrippableRequestPrefixes are header families refused as a whole: the
+// body's own headers (Content-*), the conditional requests (If-*) and the
+// WebSocket handshake and fetch metadata (Sec-*).
+var unstrippableRequestPrefixes = []string{"content-", "if-", "sec-"}
+
+// StripIdentityHeaderRefused reports whether stripIdentityHeaders refuses a
+// header name. "_" counts as "-", because the strip removes both spellings.
+// Exported for the data plane's compile step, like StripResponseHeaderRefused.
+func StripIdentityHeaderRefused(name string) bool {
+	k := strings.ReplaceAll(strings.ToLower(name), "_", "-")
+	if hopByHopHeaders[k] || unstrippableRequestHeaders[k] {
+		return true
+	}
+	for _, p := range unstrippableRequestPrefixes {
+		if strings.HasPrefix(k, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// validateStripIdentityHeaders validates settings.stripIdentityHeaders: header
+// name tokens, each named once ("_" and "-" are one name), none of them
+// refused by StripIdentityHeaderRefused.
+func validateStripIdentityHeaders(names []string) error {
+	if len(names) > MaxStripIdentityHeaders {
+		return fmt.Errorf("stripIdentityHeaders: has %d entries, at most %d are allowed", len(names), MaxStripIdentityHeaders)
+	}
+	seen := make(map[string]struct{}, len(names))
+	for _, n := range names {
+		if !validHeaderName(n) {
+			return fmt.Errorf("stripIdentityHeaders: %q is not a valid header name", n)
+		}
+		if StripIdentityHeaderRefused(n) {
+			return fmt.Errorf("stripIdentityHeaders: %q cannot be stripped (proxying, or gpm itself, needs it)", n)
+		}
+		k := strings.ReplaceAll(strings.ToLower(n), "_", "-")
+		if _, dup := seen[k]; dup {
+			return fmt.Errorf("stripIdentityHeaders: duplicate header %q (names are case-insensitive, and _ counts as -)", n)
+		}
+		seen[k] = struct{}{}
+	}
+	return nil
+}
+
 // MaxInlineErrorPageBytes bounds one inline error-page template source. The
 // data plane separately caps a rendered page at 1 MiB and serves the built-in
 // response when a template exceeds it.
@@ -1191,6 +1289,11 @@ type Settings struct {
 	// ClientLimitsSettings). nil (the default) sets no limit.
 	ClientLimits *ClientLimitsSettings `json:"clientLimits,omitempty" yaml:"clientLimits,omitempty"`
 
+	// RequestLimits bounds the shape of a single request on the HTTP and HTTPS
+	// listeners (see RequestLimitsSettings). nil (the default) adds no bound to
+	// the listeners' own header limit.
+	RequestLimits *RequestLimitsSettings `json:"requestLimits,omitempty" yaml:"requestLimits,omitempty"`
+
 	// IngressDiscovery configures the optional read-only Kubernetes Ingress
 	// reconciler that derives managed proxy hosts from annotated cluster
 	// Ingresses, which then feed DNSSync above.
@@ -1263,6 +1366,15 @@ type Settings struct {
 	// Empty (the default) strips nothing.
 	StripResponseHeaders []string `json:"stripResponseHeaders,omitempty" yaml:"stripResponseHeaders,omitempty"`
 
+	// StripIdentityHeaders adds request header names to the built-in list of
+	// identity headers a client may not assert (Remote-User, X-Forwarded-User,
+	// ...), for a backend that trusts a name of its own. They are removed on
+	// every proxy host under the same rule as the built-in ones: "_" spellings
+	// included, before any gate runs, unless the peer is in the host's
+	// identityProvider.forwardAuth.trustedProxies. A header a gate sets itself
+	// still reaches the upstream. Empty (the default) adds nothing.
+	StripIdentityHeaders []string `json:"stripIdentityHeaders,omitempty" yaml:"stripIdentityHeaders,omitempty"`
+
 	// PathBlock is the fleet path block list: a request whose path matches is
 	// refused on every proxy host that has not set pathBlock: off, ahead of the
 	// host's access lists and authentication (see PathBlockMiddleware). nil (the
@@ -1297,6 +1409,34 @@ func (c *ClientLimitsSettings) validate() error {
 		return fmt.Errorf("clientLimits.maxInFlight: must be between 0 and %d, got %d", MaxClientInFlightLimit, c.MaxInFlight)
 	}
 	return ValidateTrustedProxies("clientLimits.allowFrom", c.AllowFrom)
+}
+
+// RequestLimitsSettings bounds what one request to the data-plane listeners may
+// look like, whoever sends it.
+type RequestLimitsSettings struct {
+	// MaxTargetBytes is the longest request target (path plus query string, as
+	// sent) accepted; a longer one is answered with 414 before routing. 0 (the
+	// default) leaves the target bounded by the request header limit alone.
+	MaxTargetBytes int `json:"maxTargetBytes,omitempty" yaml:"maxTargetBytes,omitempty"`
+}
+
+// Bounds of requestLimits.maxTargetBytes. The floor keeps a typo (a value meant
+// as KiB, a missing digit) from refusing ordinary URLs, sign-in callbacks that
+// carry a code and a state included; the ceiling is the largest request header
+// limit gpm accepts, above which the value could never apply.
+const (
+	MinMaxTargetBytes = 4 << 10
+	MaxMaxTargetBytes = 1 << 20
+)
+
+func (l *RequestLimitsSettings) validate() error {
+	if l == nil || l.MaxTargetBytes == 0 {
+		return nil
+	}
+	if l.MaxTargetBytes < MinMaxTargetBytes || l.MaxTargetBytes > MaxMaxTargetBytes {
+		return fmt.Errorf("requestLimits.maxTargetBytes: must be 0 (off) or between %d and %d, got %d", MinMaxTargetBytes, MaxMaxTargetBytes, l.MaxTargetBytes)
+	}
+	return nil
 }
 
 // Access-list source fetch-loop defaults. PollInterval is only how often the
@@ -1418,7 +1558,7 @@ func (s Settings) Validate() error {
 	if s.ExternalBaseURL != "" {
 		u, err := url.Parse(s.ExternalBaseURL)
 		if err != nil || u.Scheme == "" || u.Host == "" {
-			return fmt.Errorf("externalBaseURL: must be an absolute URL, got %q", s.ExternalBaseURL)
+			return fmt.Errorf("externalBaseURL: must be an absolute URL, got %q", RedactURL(s.ExternalBaseURL))
 		}
 	}
 	if s.AdminAuth.SSOOnly && len(s.AdminAuth.Providers) == 0 {
@@ -1445,7 +1585,7 @@ func (s Settings) Validate() error {
 		}
 		u, err := url.Parse(w.URL)
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-			return fmt.Errorf("webhooks: webhook %q url must be an absolute http(s) URL, got %q", w.Name, w.URL)
+			return fmt.Errorf("webhooks: webhook %q url must be an absolute http(s) URL, got %q", w.Name, RedactURL(w.URL))
 		}
 	}
 	if err := s.TLS.validate(); err != nil {
@@ -1458,6 +1598,9 @@ func (s Settings) Validate() error {
 		return err
 	}
 	if err := s.ClientLimits.validate(); err != nil {
+		return err
+	}
+	if err := s.RequestLimits.validate(); err != nil {
 		return err
 	}
 	if err := s.DNSSync.Validate(); err != nil {
@@ -1512,10 +1655,29 @@ func (s Settings) Validate() error {
 	if err := validateStripResponseHeaders(s.StripResponseHeaders); err != nil {
 		return err
 	}
+	if err := validateStripIdentityHeaders(s.StripIdentityHeaders); err != nil {
+		return err
+	}
 	if s.PathBlock != nil {
 		if err := s.PathBlock.validate("pathBlock."); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// CheckAnnotationPrefixMigration refuses a settings write whose annotation
+// prefix would orphan the hosts an enabled discovery block manages (see
+// checkAnnotationPrefixMigration). It guards the change itself, so unlike the
+// reference checks only a settings write runs it.
+func (s Settings) CheckAnnotationPrefixMigration(cfg Config) error {
+	if s.IngressDiscovery.Enabled {
+		if err := s.IngressDiscovery.checkAnnotationPrefixMigration(cfg); err != nil {
+			return err
+		}
+	}
+	if d := s.DockerDiscoveryResolved(); d.Enabled {
+		return d.checkPrefixMigration(cfg)
 	}
 	return nil
 }
@@ -1533,12 +1695,13 @@ func (s Settings) ValidatePathBlockRefs(cfg Config) error {
 	for _, a := range cfg.AccessLists {
 		have[a.Name] = true
 	}
+	var errs []error
 	for _, name := range s.PathBlock.AccessListRefs() {
 		if !have[name] {
-			return fmt.Errorf("pathBlock.allowFrom: references unknown accessList %q", name)
+			errs = append(errs, refError("", "pathBlock", "allowFrom", name, "references unknown accessList %q", name))
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // DefaultSettings returns a safe starting configuration.

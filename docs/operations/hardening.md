@@ -28,7 +28,16 @@ The settings to check before an instance faces the internet.
   ULA) is the ordinary first-run and LAN case.
 - If a per-host SSO session may have been exposed (device theft, cookie
   leak), `POST /api/sso/revoke` (or the button under Settings) invalidates
-  every outstanding SSO session at once; users re-authenticate at the IdP.
+  every outstanding SSO session at once; users re-authenticate at the IdP. A
+  user's own [sign-out](../how-to/per-host-sso.md#sign-a-user-out) clears the
+  cookie in one browser only and does not invalidate a copy.
+- If a backend trusts an identity header that is not on the
+  [built-in list](../concepts/request-pipeline.md#identity-headers), name it in
+  [`settings.stripIdentityHeaders`](../reference/config/settings/security-headers.md#settings-strip-identity-headers),
+  or a client can send it.
+- Match a guard's `paths` as widely as the backend routes: set
+  [`pathMatch` and `caseInsensitive`](../reference/config/middleware.md#guard-path-matching)
+  when it also serves `/login/` or `/LOGIN`.
 - If an admin panel session may have been exposed, or you withdrew someone's
   admin access, `POST /api/sessions/revoke` (admin) ends every admin session
   on that instance except your own; run it on each HA instance, since sessions
@@ -44,6 +53,18 @@ The settings to check before an instance faces the internet.
   [`settings.clientLimits.maxInFlight`](../reference/config/settings/client-limits.md#settings-client-limits-max-in-flight)
   (off by default; `256` is a starting point) refuses a client's requests
   past the limit with `429`.
+- Answer overlong URLs at the edge:
+  [`settings.requestLimits.maxTargetBytes`](../reference/config/settings/request-limits.md)
+  (off by default; `8192` is a starting point) refuses a longer path plus query
+  string with `414` before any gate or upstream sees it.
+- Cap a public TCP stream host in both dimensions:
+  [`maxConns`](../reference/config/stream-host.md#total-connection-cap) for all
+  clients together and `maxConnsPerSource` for one of them (both off by default).
+- Keep secrets out of the access log: list the path prefixes that carry one
+  (webhook ids, share tokens) in the host's
+  [`accessLog.redactPaths`](../reference/config/proxy-host.md#access-log-redaction-accesslog).
+  Anyone with `*:read` can read recorded paths. Disable such a host rather than
+  delete it while clients still call it: a deleted host has no entries left.
 - Keep request headers bounded: `-max-header-bytes` (`GPM_MAX_HEADER_BYTES`,
   default 64 KiB) caps the request line plus headers on `:80` and `:443`.
   Past it HTTP/1 gets `431`; HTTP/2 gets `431` when the oversized header block
@@ -59,7 +80,7 @@ The settings to check before an instance faces the internet.
 - Prefer `${FILE:...}` secrets (Docker secrets) over `${ENV:...}` so values don't
   show up in the process environment.
 - Keep `acme.caBundle` to the one private root you mean to trust: a certificate that sets it trusts **only** that bundle for its ACME directory, and setting or changing it through the API needs the `admin` scope (with `directoryURL` and `eab`), because it decides which server gpm accepts as the CA.
-- Give a `webhook` DNS provider a `https` `url` and a `token` held as a `${ENV:}` or `${FILE:}` placeholder (the `url` is a plain setting: a literal is committed and readable by anyone who can read DNS providers, so use a placeholder if it carries a credential). gpm refuses loopback, link-local, unspecified and multicast literals at write time unless `allowInsecureLocal` is set, always refuses a link-local destination when it connects (the same guard covers the bouncer, webhook and notification targets, the acme-dns, webhook, DigitalOcean, Hetzner and deSEC DNS-01 solvers, Kubernetes and Docker discovery, and DNS sync, not the Cloudflare and RFC 2136 solvers or the ACME CA client; it ignores an address zone, so `[::ffff:169.254.169.254%25eth0]` is refused, and it refuses a destination it cannot read), never follows redirects with the token attached, and warns in the log about a plain-`http` URL to a non-loopback host; writes on `/api/dns-providers` need the `admin` scope.
+- Give a `webhook` DNS provider a `https` `url` and a `token` held as a `${ENV:}` or `${FILE:}` placeholder (the `url` is a plain setting: a literal is committed and readable by anyone who can read DNS providers, so use a placeholder if it carries a credential). gpm refuses loopback, link-local, unspecified and multicast literals at write time unless `allowInsecureLocal` is set, always refuses a link-local destination when it connects ([below](#link-local-destinations)), never follows redirects with the token attached, and warns in the log about a plain-`http` URL to a non-loopback host; writes on `/api/dns-providers` need the `admin` scope.
 - Give a webhook or notification `url` that carries a credential in its path
   (a chat or incident hook token) as a whole-value `${ENV:NAME}` or
   `${FILE:path}` placeholder, so only the reference is committed to git and
@@ -94,6 +115,42 @@ surfaces are redacted for any caller without the `admin` scope.
   same caller.
 
 Full table: [What a non-admin caller does not see](../reference/api.md#what-a-non-admin-caller-does-not-see).
+
+## Link-local destinations
+
+gpm's integration clients never connect to a link-local address, which is where cloud metadata services answer. The check runs on the address actually dialled, after name resolution, so a DNS answer cannot get around it.
+
+| Aspect | Rule |
+|---|---|
+| Refused addresses | `169.254.0.0/16`, `224.0.0.0/24`, `fe80::/10`, `ff02::/16`, and an IPv6 address that embeds one of the IPv4 ranges: IPv4-mapped (`::ffff:0:0/96`), IPv4-compatible (`::/96`), IPv4-translated (`::ffff:0:0:0/96`), NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`) and 6to4 (`2002::/16`) |
+| Also refused | A destination gpm cannot read as an address. A zone (`%eth0`) is ignored for the check |
+| Local-use NAT64 (`64:ff9b:1::/48`) | The address does not show which prefix length the translator uses, so it is read with every length (`/48`, `/56`, `/64`, `/96`) and refused when any reading is link-local, or when bits 64 to 71 are not zero. `64:ff9b:1::/96` has one reading only |
+| Still allowed | Loopback and private addresses, except for [access-list sources](../how-to/access-list-sources.md), which accept public destinations only |
+| Not recognised | A NAT64 prefix taken from your own address space. Block the metadata address on the translator if you run one |
+
+Clients that connect through the check:
+
+| Client | Environment proxy (`HTTPS_PROXY`, `HTTP_PROXY`) |
+|---|---|
+| ACME CA (orders and renewal information) and the `cloudflare` DNS-01 solver | **Honoured.** The check then applies to the proxy's address only; the proxy decides which destination it connects to |
+| DNS-01 solvers `digitalocean`, `hetzner`, `desec`, `acme-dns` and `webhook` | Ignored |
+| DNS-01 solver `rfc2136` (TCP and UDP) | Not applicable, not HTTP |
+| DNS sync (Pi-hole and Cloudflare) | Ignored |
+| Webhook and notification targets | Ignored |
+| Access-list sources | Ignored |
+| Bouncer (CrowdSec and HTTP hook) | Ignored |
+| Kubernetes discovery, and Docker discovery over `tcp://` or `https://` | Ignored |
+
+Connections made without the check:
+
+| Connection | Why |
+|---|---|
+| Upstreams of proxy hosts, locations and upstream groups, their health probes, and stream targets | Proxied traffic goes where the host says, and a backend on a link-local address is legitimate. Docker discovery has its own rule ([`allowLinkLocal`](../reference/config/settings/docker-discovery.md#settings-docker-discovery-allow-link-local)) |
+| The auth-request outpost (`authRequest.outpostURL`) | Reached like an upstream, normally on the internal network |
+| OIDC providers (discovery, keys, token exchange) | Uses the default HTTP client, environment proxy included. Writes on `/api/identity-providers` need the `admin` scope |
+| DNS lookups | A resolver on a link-local address is a normal setup. The DNS-01 propagation check asks `1.1.1.1` directly |
+| `git fetch` of an HA follower | Runs the `git` command against the remote of the config repo, which the API cannot set |
+| Docker discovery over the Unix socket | Not a network connection |
 
 ## Multipath TCP is off
 

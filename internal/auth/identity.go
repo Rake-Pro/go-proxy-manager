@@ -32,31 +32,7 @@ type Identity struct {
 // never auto-promoted. AdminGroups win over UserGroups; with no group match the
 // configured DefaultRole applies (empty default = deny).
 func MapRole(groups []string, rm *model.RoleMapping) Role {
-	if rm == nil {
-		return RoleNone
-	}
-	have := make(map[string]struct{}, len(groups))
-	for _, g := range groups {
-		have[g] = struct{}{}
-	}
-	for _, g := range rm.AdminGroups {
-		if _, ok := have[g]; ok {
-			return RoleAdmin
-		}
-	}
-	for _, g := range rm.UserGroups {
-		if _, ok := have[g]; ok {
-			return RoleUser
-		}
-	}
-	switch Role(rm.DefaultRole) {
-	case RoleAdmin:
-		return RoleAdmin
-	case RoleUser:
-		return RoleUser
-	default:
-		return RoleNone
-	}
+	return Role(rm.RoleFor(groups))
 }
 
 // MFASatisfied reports whether the IdP asserted a multi-factor authentication,

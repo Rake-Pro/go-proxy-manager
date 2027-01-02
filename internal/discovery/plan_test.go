@@ -707,7 +707,7 @@ func TestChainDiffersCoversEveryTemplateField(t *testing.T) {
 		"TLS": true, "RobotsNoIndex": true, "Timeouts": true,
 		"Middlewares": true, "AccessLists": true, "AccessListsMode": true,
 		"StripResponseHeaders": true, "SecurityHeaders": true, "Locations": true,
-		"PathBlock": true,
+		"PathBlock": true, "AccessLog": true,
 		// Compared only when the template sets it: unset means the stored
 		// host owns the field (see whenSet below).
 		"TrustedProxies": true,

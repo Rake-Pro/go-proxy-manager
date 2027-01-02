@@ -2,6 +2,7 @@ package dataplane
 
 import (
 	"bufio"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -42,6 +43,10 @@ type AccessEntry struct {
 	// ("path-block", "access-list", "rate-limit", "guard", ...; the label set of
 	// the denial counter); empty when no tier refused it.
 	Deny string `json:"deny,omitempty"`
+	// CutShort marks a response the client did not get in full: the client left,
+	// or the upstream broke off, after gpm had started to answer. Status is the
+	// one gpm answered with and Bytes the body bytes written until then.
+	CutShort bool `json:"cutShort,omitempty"`
 }
 
 // internalNets is the operator's extra internal networks, shared with the
@@ -233,10 +238,11 @@ func (hs *handlerSwitch) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // dataHandler builds one listener's swappable chain: the plain dispatch handler
 // and its observed wrapper are constructed once, and SetAccessLog picks the
 // active side at runtime. Both sides count requests against the per-client
-// in-flight limit (see limitInFlight), inside the observer so a refusal is
-// logged and counted like any other response.
+// in-flight limit (see limitInFlight) and refuse an overlong request target
+// (see limitTarget), inside the observer so a refusal is logged and counted
+// like any other response.
 func (s *Server) dataHandler(dispatch http.HandlerFunc) *handlerSwitch {
-	dispatch = s.limitInFlight(dispatch)
+	dispatch = limitTarget(s.limitInFlight(dispatch))
 	return newHandlerSwitch(dispatch, s.observe(dispatch), s.observeActive())
 }
 
@@ -264,15 +270,16 @@ func (s *Server) observe(next http.Handler) http.Handler {
 		sink := analyticsSink()
 		active := sink != nil && sink.Active()
 
-		// The matched proxy host, resolved once: the debug headers and the metric
-		// labels want the same answer, and lookup is a map hit.
+		// The matched proxy host, resolved once for the metric and analytics
+		// labels, and the path redaction of whatever is recorded below, which
+		// also covers names gpm answers with a 404. Both are map hits.
 		hostName := ""
-		if s.debugHeaders || mh != nil || active {
-			if rt := s.current(); rt != nil {
-				if hh, ok := rt.lookup(r.Host); ok {
-					hostName = hh.host
-				}
+		var redact pathRedactor
+		if rt := s.current(); rt != nil {
+			if hh, ok := rt.lookup(r.Host); ok {
+				hostName = hh.host
 			}
+			redact = rt.redactorFor(r.Host)
 		}
 
 		var rid string
@@ -307,154 +314,182 @@ func (s *Server) observe(next http.Handler) http.Handler {
 		// the event, the counters and the log entry are built after the handler
 		// returns.
 		var meta *reqMeta
-		var origPath, origQuery string
 		if accessLog || active || mh != nil || s.slowThreshold > 0 {
 			meta = &reqMeta{}
 			r = withReqMeta(r, meta)
 		}
-		if active {
-			// The classifier must see what the client sent, not what a rewrite or
-			// strip-prefix middleware turned it into.
-			origPath, origQuery = r.URL.Path, r.URL.RawQuery
-		} else {
+		if !active {
 			sink = nil
 		}
+		// The path and query as the client sent them: a rewrite or strip-prefix
+		// step changes r.URL in place.
+		origPath, origQuery := r.URL.Path, r.URL.RawQuery
 
 		obs := &responseObserver{ResponseWriter: w}
+		// Recorded in a deferred step, so a request whose handler panics is
+		// recorded too: the reverse proxy aborts with http.ErrAbortHandler when
+		// the body copy to a client that left (or from an upstream that broke
+		// off) fails. The panic is not recovered, so it still reaches net/http,
+		// which closes the connection or resets the stream.
+		returned := false
+		defer func() {
+			cutShort := !returned
+			dur := time.Since(start)
+			status := obs.status
+			switch {
+			case meta != nil && meta.clientClosed && !obs.wrote:
+				// The client went away before the upstream answered and nothing was
+				// written (nginx's 499); the hijack that closed the connection is
+				// not an upgrade.
+				status = statusClientClosed
+				obs.hijacked = false
+			case cutShort && !obs.wrote && !obs.hijacked:
+				// Aborted with no status sent: the client left (499), or the
+				// handler failed and net/http closes without an answer.
+				status = http.StatusInternalServerError
+				if errors.Is(r.Context().Err(), context.Canceled) {
+					status = statusClientClosed
+				}
+			case status == 0:
+				status = http.StatusOK // handler wrote nothing / hijacked
+			}
+			if mh != nil {
+				label := hostName
+				if label == "" {
+					label = unknownHostLabel
+				}
+				var in int64
+				if body != nil {
+					in = body.n.Load()
+				}
+				mh.HTTPRequest(label, r.Method, status, dur, in, obs.bytes)
+				// A hijacked upgrade never writes a status through the observer, so
+				// treat the hijack itself as the success signal alongside a 101.
+				if isUpgradeRequest(r) && (obs.hijacked || status == http.StatusSwitchingProtocols) {
+					mh.WebsocketUpgrade(label)
+				}
+			}
+
+			slow := s.slowThreshold > 0 && dur >= s.slowThreshold
+			if sink == nil && !accessLog && !slow {
+				return
+			}
+			// Derived once for the analytics event and the log line alike.
+			clientIP := s.clientIPOf(r)
+			path, redacted := r.URL.Path, false
+			if redact != nil {
+				path, redacted = redact.recorded(origPath, path)
+			}
+
+			if sink != nil {
+				evHost := hostName
+				if evHost == "" {
+					evHost = unknownHostLabel
+				}
+				evPath := origPath
+				if redacted {
+					evPath = path
+				}
+				// Record never blocks: the collector queues the event (or drops it).
+				// The event is stamped with the completion time, so a long-lived
+				// connection counts in the minute it ended, never in a slot the
+				// collector has already rolled past.
+				sink.Record(analytics.Event{
+					Time:      time.Now(),
+					Host:      evHost,
+					Method:    r.Method,
+					Status:    status,
+					BytesOut:  obs.bytes,
+					DurMs:     dur.Milliseconds(),
+					Client:    clientIP,
+					Deny:      meta.deny,
+					Signature: meta.sig,
+					Path:      evPath,
+					RawQuery:  origQuery,
+					UserAgent: r.UserAgent(),
+				})
+			}
+			if !accessLog && !slow {
+				return
+			}
+
+			var clientStr, country, source string
+			if ip := clientIP; ip != nil {
+				clientStr = ip.String()
+				source = sourceOf(ip)
+				// Country for the log viewer and the log line, only while a GeoIP
+				// database is loaded. The lookup is an in-memory mmdb walk (about a
+				// microsecond) after the handler has finished writing.
+				if cc, ok := currentGeoDB().Country(ip); ok {
+					country = cc
+				}
+			}
+
+			// Client-sized strings are clipped for the ring and the log line alike.
+			path = logPath(path)
+			method, host := logMethod(r.Method), logHost(r.Host)
+
+			// Capture into the in-memory ring for the /api/logs viewer. Only when access
+			// logging is on, so the default (off) path stays allocation-free. The
+			// strings are copied so an entry does not keep the request line alive.
+			if accessLog && s.logBuf != nil {
+				s.logBuf.add(AccessEntry{
+					Time:    start,
+					Method:  strings.Clone(method),
+					Host:    strings.Clone(host),
+					Path:    strings.Clone(path),
+					Status:  status,
+					Bytes:   obs.bytes,
+					DurMs:   dur.Milliseconds(),
+					Client:  clientStr,
+					Country: country,
+					Source:  source,
+					Deny:    meta.deny,
+
+					CutShort: cutShort,
+				})
+			}
+
+			ev := log.Info()
+			if slow && !accessLog {
+				ev = log.Warn()
+			}
+			ev = ev.Str("component", "access").
+				Str("method", method).
+				Str("host", host).
+				Str("path", path).
+				Int("status", status).
+				Int64("bytes", obs.bytes).
+				Dur("dur", dur).
+				Str("peer", peerAddr(r))
+			if clientStr != "" {
+				ev = ev.Str("client", clientStr)
+			}
+			if country != "" {
+				ev = ev.Str("country", country)
+			}
+			if source != "" {
+				ev = ev.Str("source", source)
+			}
+			if meta != nil && meta.deny != "" {
+				ev = ev.Str("deny", meta.deny)
+			}
+			if rid != "" {
+				ev = ev.Str("rid", rid)
+			}
+			if obs.hijacked {
+				ev = ev.Bool("hijacked", true)
+			}
+			if cutShort {
+				ev = ev.Bool("cutShort", true)
+			}
+			if slow {
+				ev = ev.Bool("slow", true)
+			}
+			ev.Msg("access")
+		}()
 		next.ServeHTTP(obs, r)
-
-		dur := time.Since(start)
-		status := obs.status
-		switch {
-		case meta != nil && meta.clientClosed && !obs.wrote:
-			// The client went away before the upstream answered and nothing was
-			// written (nginx's 499); the hijack that closed the connection is
-			// not an upgrade.
-			status = statusClientClosed
-			obs.hijacked = false
-		case status == 0:
-			status = http.StatusOK // handler wrote nothing / hijacked
-		}
-		if mh != nil {
-			label := hostName
-			if label == "" {
-				label = unknownHostLabel
-			}
-			var in int64
-			if body != nil {
-				in = body.n
-			}
-			mh.HTTPRequest(label, r.Method, status, dur, in, obs.bytes)
-			// A hijacked upgrade never writes a status through the observer, so
-			// treat the hijack itself as the success signal alongside a 101.
-			if isUpgradeRequest(r) && (obs.hijacked || status == http.StatusSwitchingProtocols) {
-				mh.WebsocketUpgrade(label)
-			}
-		}
-
-		slow := s.slowThreshold > 0 && dur >= s.slowThreshold
-		if sink == nil && !accessLog && !slow {
-			return
-		}
-		// Derived once for the analytics event and the log line alike.
-		clientIP := s.clientIPOf(r)
-
-		if sink != nil {
-			evHost := hostName
-			if evHost == "" {
-				evHost = unknownHostLabel
-			}
-			// Record never blocks: the collector queues the event (or drops it).
-			// The event is stamped with the completion time, so a long-lived
-			// connection counts in the minute it ended, never in a slot the
-			// collector has already rolled past.
-			sink.Record(analytics.Event{
-				Time:      time.Now(),
-				Host:      evHost,
-				Method:    r.Method,
-				Status:    status,
-				BytesOut:  obs.bytes,
-				DurMs:     dur.Milliseconds(),
-				Client:    clientIP,
-				Deny:      meta.deny,
-				Signature: meta.sig,
-				Path:      origPath,
-				RawQuery:  origQuery,
-				UserAgent: r.UserAgent(),
-			})
-		}
-		if !accessLog && !slow {
-			return
-		}
-
-		var clientStr, country, source string
-		if ip := clientIP; ip != nil {
-			clientStr = ip.String()
-			source = sourceOf(ip)
-			// Country for the log viewer and the log line, only while a GeoIP
-			// database is loaded. The lookup is an in-memory mmdb walk (about a
-			// microsecond) after the handler has finished writing.
-			if cc, ok := currentGeoDB().Country(ip); ok {
-				country = cc
-			}
-		}
-
-		// Client-sized strings are clipped for the ring and the log line alike.
-		method, host, path := logMethod(r.Method), logHost(r.Host), logPath(r.URL.Path)
-
-		// Capture into the in-memory ring for the /api/logs viewer. Only when access
-		// logging is on, so the default (off) path stays allocation-free. The
-		// strings are copied so an entry does not keep the request line alive.
-		if accessLog && s.logBuf != nil {
-			s.logBuf.add(AccessEntry{
-				Time:    start,
-				Method:  strings.Clone(method),
-				Host:    strings.Clone(host),
-				Path:    strings.Clone(path),
-				Status:  status,
-				Bytes:   obs.bytes,
-				DurMs:   dur.Milliseconds(),
-				Client:  clientStr,
-				Country: country,
-				Source:  source,
-				Deny:    meta.deny,
-			})
-		}
-
-		ev := log.Info()
-		if slow && !accessLog {
-			ev = log.Warn()
-		}
-		ev = ev.Str("component", "access").
-			Str("method", method).
-			Str("host", host).
-			Str("path", path).
-			Int("status", status).
-			Int64("bytes", obs.bytes).
-			Dur("dur", dur).
-			Str("peer", peerAddr(r))
-		if clientStr != "" {
-			ev = ev.Str("client", clientStr)
-		}
-		if country != "" {
-			ev = ev.Str("country", country)
-		}
-		if source != "" {
-			ev = ev.Str("source", source)
-		}
-		if meta != nil && meta.deny != "" {
-			ev = ev.Str("deny", meta.deny)
-		}
-		if rid != "" {
-			ev = ev.Str("rid", rid)
-		}
-		if obs.hijacked {
-			ev = ev.Bool("hijacked", true)
-		}
-		if slow {
-			ev = ev.Bool("slow", true)
-		}
-		ev.Msg("access")
+		returned = true
 	})
 }
 
